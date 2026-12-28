@@ -319,9 +319,9 @@ class Hp7RtspServer:
                 "-flags",
                 "low_delay",
                 "-analyzeduration",
-                "300000",
+                "1500000",
                 "-probesize",
-                "300000",
+                "1500000",
                 "-max_delay",
                 "0",
                 "-f",
@@ -337,7 +337,7 @@ class Hp7RtspServer:
                     "-c:v",
                     "libx264",
                     "-preset",
-                    "veryfast",
+                    "superfast",
                     "-tune",
                     "zerolatency",
                     "-profile:v",
@@ -359,7 +359,7 @@ class Hp7RtspServer:
                     "-bf",
                     "0",
                     "-threads",
-                    "4",
+                    "3",
                     "-pix_fmt",
                     "yuv420p",
                     "-x264-params",
@@ -737,7 +737,21 @@ class Hp7RtspServer:
                             )
 
                     req_hdr = headers.get("require", "").lower()
-                    want_bc = "www.onvif.org/ver20/backchannel" in req_hdr
+                    ua_hdr = headers.get("user-agent", "").lower()
+                    # Always advertise the ONVIF backchannel track to go2rtc
+                    # (even on an initial recvonly DESCRIBE) so go2rtc keeps
+                    # audio sendonly ready when the user later presses Talk.
+                    want_bc = (
+                        "www.onvif.org/ver20/backchannel" in req_hdr
+                        or "go2rtc" in ua_hdr
+                    )
+                    _LOGGER.info(
+                        "Hp7RtspServer: DESCRIBE ua=%r require=%r want_bc=%s sps=%s",
+                        headers.get("user-agent", ""),
+                        headers.get("require", ""),
+                        want_bc,
+                        self._sps is not None,
+                    )
                     sdp = self._build_sdp(include_backchannel=want_bc).encode("ascii")
                     base_uri = uri if uri.endswith("/") else uri + "/"
                     resp = (

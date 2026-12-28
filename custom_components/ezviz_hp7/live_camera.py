@@ -350,6 +350,25 @@ def _slice_lan_keyframe_chunk(chunk: bytes) -> bytes:
     return chunk
 
 
+def _has_scrambled_video_pes(data: bytes) -> bool:
+    """Return True if ``data`` contains a video PES (0xE0) with scrambling bits set.
+
+    Checking this BEFORE handing the first chunk to ``_maybe_decrypt()`` /
+    ``_fanout()`` ensures decryption activates on packet #1 instead of letting
+    the first 8 encrypted packets corrupt ffmpeg's cold-start decoder state.
+    """
+    pos = 0
+    marker = b"\x00\x00\x01\xe0"
+    n = len(data)
+    while True:
+        idx = data.find(marker, pos)
+        if idx < 0 or idx + 7 > n:
+            return False
+        if (data[idx + 6] & 0x30) != 0:
+            return True
+        pos = idx + 4
+
+
 def _strip_mpeg_ps_audio(data: bytes) -> bytes:
     """Remove mislabelled 0xC0 audio PES packets from MPEG-PS so ffmpeg's
     mpeg demuxer does not waste analyzeduration probing invalid MP2 frames."""
@@ -1530,6 +1549,16 @@ class Hp7StreamRelay:
                     # MP2, so we feed the extracted AAC to a second input
                     # instead. Video stays a clean raw passthrough; audio
                     # comes from the de-mislabelled PES.
+                    # Activate decryption on the VERY FIRST scrambled video PES
+                    # packet so zero encrypted bytes ever leak into the GOP
+                    # cache or ffmpeg's cold-start probe/decoder.
+                    if (
+                        self._decrypt_key is None
+                        and not self._decrypt_failed
+                        and _has_scrambled_video_pes(body)
+                    ):
+                        self._warned_scrambled = True
+                        self._enable_decryption()
                     body = self._maybe_decrypt(body)
                     if not body:
                         continue
