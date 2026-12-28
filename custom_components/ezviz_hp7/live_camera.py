@@ -2304,26 +2304,18 @@ class Hp7LiveCamera(Camera):
         if self._stream_mode == "mjpeg":
             return None
         if self._rtsp_server is not None and self._rtsp_server.port:
+            # Trigger on-demand H.264 IDR keyframes whenever HA's go2rtc
+            # WebRTC provider queries stream_source for a new viewer (without
+            # overriding async_handle_async_webrtc_offer, which would make HA
+            # bypass the go2rtc WebRTC provider).
+            self._rtsp_server.request_keyframe()
+            loop = asyncio.get_running_loop()
+            loop.call_later(0.15, self._rtsp_server.request_keyframe)
+            loop.call_later(0.35, self._rtsp_server.request_keyframe)
             return self._rtsp_server.rtsp_url
         if self._relay.port == 0:
             return None
         return self._relay.http_stream_url
-
-    async def async_handle_async_webrtc_offer(
-        self, offer_sdp: str, session_id: str, send_message: Any
-    ) -> None:
-        """Force immediate H.264 IDR keyframes when a new WebRTC viewer joins."""
-        if self._rtsp_server is not None:
-            self._rtsp_server.request_keyframe()
-            loop = asyncio.get_running_loop()
-            # Follow-up IDR pulses right as ICE/DTLS completes (~150-350 ms)
-            # so the browser paints its first frame immediately instead of
-            # waiting for the next scheduled GOP keyframe.
-            loop.call_later(0.15, self._rtsp_server.request_keyframe)
-            loop.call_later(0.35, self._rtsp_server.request_keyframe)
-        await super().async_handle_async_webrtc_offer(
-            offer_sdp, session_id, send_message
-        )
 
     async def handle_async_mjpeg_stream(self, request):
         """Serve a per-viewer MJPEG transcode of the live stream.
