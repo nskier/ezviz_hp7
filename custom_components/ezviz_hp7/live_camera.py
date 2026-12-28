@@ -765,6 +765,8 @@ class Hp7StreamRelay:
         self._active_lan: bool = False
         self._idle_handle: Optional[asyncio.TimerHandle] = None
         self._active_clients: int = 0
+        # True when Hp7RtspServer owns H.264/Opus transcoding + WebRTC delivery.
+        self._rtsp_managed: bool = False
 
     @property
     def port(self) -> int:
@@ -773,6 +775,10 @@ class Hp7StreamRelay:
     @property
     def stream_url(self) -> str:
         return f"tcp://127.0.0.1:{self._port}"
+
+    @property
+    def http_stream_url(self) -> str:
+        return f"http://127.0.0.1:{self._port}/stream.ts"
 
     @property
     def detected_codec(self) -> Optional[str]:
@@ -1206,6 +1212,7 @@ class Hp7StreamRelay:
         if (
             codec == "hevc"
             and self._stream_mode == "webrtc"
+            and not self._rtsp_managed
             and not self._warned_hevc_webrtc
         ):
             self._warned_hevc_webrtc = True
@@ -1696,6 +1703,26 @@ class Hp7StreamRelay:
             return
 
         loop = asyncio.get_event_loop()
+        # Detect HTTP GET requests concurrently so HTTP clients (go2rtc /
+        # browsers) get a proper 200 OK header without delaying raw TCP clients.
+        is_http_client = False
+
+        async def _sniff_http_request() -> None:
+            nonlocal is_http_client
+            try:
+                head = await asyncio.wait_for(reader.read(4), timeout=0.05)
+                if head.startswith(b"GET "):
+                    is_http_client = True
+                    buf = bytearray(head)
+                    while b"\r\n\r\n" not in buf and len(buf) < 8192:
+                        more = await asyncio.wait_for(reader.read(1024), timeout=1.0)
+                        if not more:
+                            break
+                        buf.extend(more)
+            except (asyncio.TimeoutError, OSError, asyncio.CancelledError):
+                pass
+
+        http_sniff_task = asyncio.create_task(_sniff_http_request())
         proc: Optional[asyncio.subprocess.Process] = None
         v_listener: Optional[socket.socket] = None
         a_listener: Optional[socket.socket] = None
@@ -1789,7 +1816,7 @@ class Hp7StreamRelay:
         # and let +genpts derive timestamps from the stream everywhere else.
         wallclock = (
             ["-use_wallclock_as_timestamps", "1"]
-            if self._stream_mode == "webrtc"
+            if (self._stream_mode == "webrtc" and not self._rtsp_managed)
             else []
         )
         try:
@@ -1816,16 +1843,18 @@ class Hp7StreamRelay:
                 # auto sniffed HEVC off the stream. hevc_copy / h264 pass the
                 # elementary stream through untouched (HEVC-capable players,
                 # Frigate, H.264 firmware).
-                # In MJPEG mode the per-viewer ffmpeg decodes whatever codec
-                # to JPEG itself, so transcoding HEVC->H.264 here is pure waste
-                # (a double decode+encode) and its decoder was the source of
-                # the "VPS 0 does not exist" errors on HPD7 (#39). Only the
-                # WebRTC path actually needs H.264, so gate the transcode on it.
-                lan_transcode = self._stream_mode == "webrtc" and (
-                    self._video_codec == "hevc"
-                    or (
-                        self._video_codec == "auto"
-                        and self._detected_codec == "hevc"
+                # When Hp7RtspServer manages the WebRTC path it performs a
+                # single shared H.264/Opus/AAC transcode, so the raw relay
+                # stays passthrough (-c:v copy).
+                lan_transcode = (
+                    self._stream_mode == "webrtc"
+                    and not self._rtsp_managed
+                    and (
+                        self._video_codec == "hevc"
+                        or (
+                            self._video_codec == "auto"
+                            and self._detected_codec == "hevc"
+                        )
                     )
                 )
                 cmd = [
@@ -1880,7 +1909,7 @@ class Hp7StreamRelay:
                 else:
                     cfg = "h264"
                 in_is_hevc = cfg in ("hevc", "hevc_copy")
-                transcode = cfg == "hevc"
+                transcode = (cfg == "hevc") and not self._rtsp_managed
                 in_fmt = "hevc" if in_is_hevc else "h264"
 
                 cmd = [
@@ -1984,6 +2013,7 @@ class Hp7StreamRelay:
 
             assert proc.stdout is not None
             got_output = False
+            sent_http_headers = False
             while True:
                 try:
                     data = await asyncio.wait_for(
@@ -2005,6 +2035,24 @@ class Hp7StreamRelay:
                     break
                 if not data:
                     break
+                if not sent_http_headers:
+                    sent_http_headers = True
+                    if not http_sniff_task.done():
+                        http_sniff_task.cancel()
+                        try:
+                            await http_sniff_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                    if is_http_client:
+                        try:
+                            writer.write(
+                                b"HTTP/1.1 200 OK\r\n"
+                                b"Content-Type: video/mp2t\r\n"
+                                b"Cache-Control: no-cache, no-store\r\n"
+                                b"Connection: close\r\n\r\n"
+                            )
+                        except (ConnectionResetError, BrokenPipeError):
+                            break
                 got_output = True
                 try:
                     writer.write(data)
@@ -2017,6 +2065,8 @@ class Hp7StreamRelay:
                 self._serial, exc,
             )
         finally:
+            if not http_sniff_task.done():
+                http_sniff_task.cancel()
             stop_event.set()
             # Unsubscribe from the shared broadcast.
             for q in (v_q, a_q, raw_q):
@@ -2067,7 +2117,7 @@ class Hp7StreamRelay:
 
 
 class Hp7LiveCamera(Camera):
-    """Live H.264 + AAC stream from the HP7/CP7 via the VTM cloud relay."""
+    """Live H.264 + Opus/AAC stream with ONVIF two-way audio backchannel."""
 
     _attr_has_entity_name = True
     _attr_translation_key = "live"
@@ -2077,15 +2127,17 @@ class Hp7LiveCamera(Camera):
         serial: str,
         model: str,
         relay: Hp7StreamRelay,
-        stream_mode: str = "mjpeg",
+        stream_mode: str = "webrtc",
         ffmpeg_path: str = "ffmpeg",
+        rtsp_server: Any = None,
     ) -> None:
         super().__init__()
         self._serial = serial
         self._model = model
         self._relay = relay
-        self._stream_mode = (stream_mode or "mjpeg").lower()
+        self._stream_mode = (stream_mode or "webrtc").lower()
         self._ffmpeg_path = ffmpeg_path
+        self._rtsp_server = rtsp_server
         self._attr_unique_id = f"{DOMAIN}_{serial}_live"
 
     @property
@@ -2099,36 +2151,36 @@ class Hp7LiveCamera(Camera):
 
         # In MJPEG mode we don't advertise STREAM: HA would otherwise try to
         # run its HLS/WebRTC pipeline (go2rtc) instead of calling our
-        # handle_async_mjpeg_stream. The MJPEG path is codec-agnostic and
-        # avoids the go2rtc/HEVC issues entirely.
+        # handle_async_mjpeg_stream.
         if self._stream_mode == "mjpeg":
             return CameraEntityFeature(0)
         return CameraEntityFeature.STREAM
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        """Surface what's actually driving the live view (source/mode/codec).
-
-        Lets the user see — and put an on-screen badge for — whether they're
-        on local vs cloud, WebRTC vs MJPEG, and H.264 vs HEVC, which is
-        otherwise invisible with source=auto / mode=auto.
-        """
+        """Surface what's actually driving the live view (source/mode/codec)."""
         codec = self._relay.detected_codec
         if not codec:
             cfg = self._relay._video_codec
             codec = cfg if cfg and cfg != "auto" else "unknown"
-        return {
+        attrs: dict[str, Any] = {
             "stream_source": self._relay.active_source,
             "stream_mode": self._stream_mode,
             "video_codec": codec,
+            "talkback_supported": self._rtsp_server is not None,
         }
+        if self._rtsp_server is not None and self._rtsp_server.port:
+            attrs["rtsp_url"] = self._rtsp_server.rtsp_url
+        return attrs
 
     async def stream_source(self) -> Optional[str]:
         if self._stream_mode == "mjpeg":
             return None
+        if self._rtsp_server is not None and self._rtsp_server.port:
+            return self._rtsp_server.rtsp_url
         if self._relay.port == 0:
             return None
-        return self._relay.stream_url
+        return self._relay.http_stream_url
 
     async def handle_async_mjpeg_stream(self, request):
         """Serve a per-viewer MJPEG transcode of the live stream.
@@ -2251,71 +2303,86 @@ async def async_setup_live_entities(
     if coordinator is not None:
         coordinator.live_relay = relay
 
-    # "auto": probe the actual video codec once and pick the delivery mode so
-    # users don't have to know it — H.264 → webrtc (audio + low latency),
-    # HEVC → mjpeg (WebRTC can't show HEVC). This avoids the recurring "grey
-    # screen / no video" reports on HEVC firmware. The probe reuses the same
-    # prewarmed session the first viewer will use, so it isn't wasted; if the
-    # codec can't be determined (device offline / cloud-only firmware that
-    # never emits), we fall back to mjpeg, which always works.
+    # "auto": now resolves directly to "webrtc" using our built-in local RTSP
+    # server (which handles both native H.264 and HEVC -> H.264 + Opus + ONVIF
+    # two-way audio backchannel with zero external go2rtc.yaml wiring). Users
+    # can still explicitly pick "mjpeg" in Options if they want JPEG-only.
     effective_mode = stream_mode
     if stream_mode == "auto":
         effective_mode = await _resolve_auto_stream_mode(relay)
         relay._stream_mode = effective_mode
         data["stream_mode_effective"] = effective_mode
 
-    # Only WebRTC can hit the HEVC-can't-play situation; clear stale repairs
-    # for every other resolved mode.
-    if effective_mode != "webrtc":
-        try:
-            from homeassistant.helpers import issue_registry as ir
+    rtsp_server = None
+    if effective_mode == "webrtc":
+        from .rtsp_server import Hp7RtspServer
+        from .talk import Hp7TalkBridge
 
-            ir.async_delete_issue(hass, DOMAIN, f"hevc_webrtc_{serial}")
-        except Exception:  # noqa: BLE001
-            pass
+        talk_bridge = Hp7TalkBridge(api=api, serial=serial, channel=1)
+        rtsp_server = Hp7RtspServer(
+            relay=relay,
+            talk_bridge=talk_bridge,
+            bind_host="127.0.0.1",
+            listen_port=0,
+            transcode_to_h264=(video_codec != "h264"),
+        )
+        await rtsp_server.start()
+        relay._rtsp_managed = True
+        data["talk_bridge"] = talk_bridge
+        data["rtsp_server"] = rtsp_server
+
+    # Clear stale HEVC/WebRTC repairs now that the built-in RTSP server handles
+    # HEVC -> H.264 cleanly in WebRTC mode.
+    try:
+        from homeassistant.helpers import issue_registry as ir
+
+        ir.async_delete_issue(hass, DOMAIN, f"hevc_webrtc_{serial}")
+    except Exception:  # noqa: BLE001
+        pass
 
     async_add_entities(
-        [Hp7LiveCamera(serial, model, relay, stream_mode=effective_mode)]
+        [
+            Hp7LiveCamera(
+                serial,
+                model,
+                relay,
+                stream_mode=effective_mode,
+                rtsp_server=rtsp_server,
+            )
+        ]
     )
 
 
 async def _resolve_auto_stream_mode(relay: "Hp7StreamRelay") -> str:
-    """Probe the video codec and map it to a delivery mode.
+    """Resolve 'auto' stream mode to 'webrtc' (built-in RTSP handles H.264 & HEVC)."""
+    from .const import STREAM_MODE_WEBRTC
 
-    Returns "webrtc" for H.264, "mjpeg" for HEVC or when the codec can't be
-    sniffed within the timeout (mjpeg is the safe, codec-agnostic default).
-    """
-    from .const import STREAM_MODE_MJPEG, STREAM_MODE_WEBRTC
-
-    try:
-        await relay.prewarm()
-    except Exception as exc:  # noqa: BLE001
-        _LOGGER.debug("Hp7StreamRelay: auto-probe prewarm failed: %s", exc)
-        return STREAM_MODE_MJPEG
-
-    # Poll up to ~10 s for the broadcast reader to sniff the first keyframe.
-    codec: Optional[str] = None
-    for _ in range(50):
-        codec = relay.detected_codec
-        if codec is not None:
-            break
-        await asyncio.sleep(0.2)
-
-    mode = STREAM_MODE_WEBRTC if codec == "h264" else STREAM_MODE_MJPEG
     _LOGGER.info(
-        "Hp7StreamRelay: auto stream mode — detected codec=%s → %s (serial=%s)",
-        codec or "unknown", mode, relay._serial,
+        "Hp7StreamRelay: auto stream mode → webrtc via built-in RTSP server (serial=%s)",
+        relay._serial,
     )
-    return mode
+    return STREAM_MODE_WEBRTC
 
 
 async def async_unload_live_entities(
     hass: HomeAssistant, entry: ConfigEntry
 ) -> None:
-    """Tear down the per-entry stream relay on unload."""
+    """Tear down the per-entry RTSP server, talk bridge, and stream relay on unload."""
     data: Optional[dict[str, Any]] = hass.data.get(DOMAIN, {}).get(entry.entry_id)
     if not data:
         return
+    rtsp_server = data.pop("rtsp_server", None)
+    if rtsp_server is not None:
+        try:
+            await rtsp_server.stop()
+        except Exception:  # noqa: BLE001
+            pass
+    talk_bridge = data.pop("talk_bridge", None)
+    if talk_bridge is not None:
+        try:
+            talk_bridge.stop()
+        except Exception:  # noqa: BLE001
+            pass
     relay: Optional[Hp7StreamRelay] = data.pop("live_relay", None)
     if relay is not None:
         await relay.stop()

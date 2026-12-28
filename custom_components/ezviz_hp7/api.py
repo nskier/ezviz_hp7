@@ -92,6 +92,7 @@ class Hp7Api:
         self.key_needs_otp: set[str] = set()
         self._feature_logged: set[str] = set()
         self._switch_logged: set[str] = set()
+        self._image_para_cache: dict[str, dict[str, int]] = {}
 
 
     @property
@@ -640,8 +641,50 @@ class Hp7Api:
 
     # SwitchType.PRIVACY (camera blackout) = 7.
     _PRIVACY_SWITCH_TYPE = 7
+    # SwitchType.WIDE_DYNAMIC_RANGE (WDR) = 604.
+    _WDR_SWITCH_TYPE = 604
     # SwitchType.CHIME_INDICATOR_LIGHT (HP7 doorbell label/name LED) = 611.
     _LABEL_LIGHT_SWITCH_TYPE = 611
+    _IMAGE_PARA_DEFAULTS: dict[str, int] = {
+        "brightness": 50,
+        "contrast": 50,
+        "saturation": 50,
+        "sharpness": 50,
+    }
+
+    def set_wdr(self, serial: str, enable: bool) -> bool:
+        """Toggle Wide Dynamic Range (SWITCH 604)."""
+        self.ensure_client()
+        if not self._client:
+            return False
+        try:
+            self._client.switch_status(
+                serial,
+                self._WDR_SWITCH_TYPE,
+                bool(enable),
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("EZVIZ HP7: WDR switch_status failed: %s", exc)
+            return False
+
+    def set_image_para(self, serial: str, **fields: int) -> bool:
+        """Update one or more image_para ISP fields (0-100), preserving others."""
+        self.ensure_client()
+        if not self._client:
+            return False
+        current = dict(self._image_para_cache.get(serial) or self._IMAGE_PARA_DEFAULTS)
+        for key, val in fields.items():
+            if key in self._IMAGE_PARA_DEFAULTS:
+                current[key] = max(0, min(100, int(round(val))))
+        payload = json.dumps(current, separators=(",", ":"))
+        try:
+            self._client.set_common_key_value(serial, 1, "image_para", payload)
+            self._image_para_cache[serial] = current
+            return True
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("EZVIZ HP7: set_image_para failed: %s", exc)
+            return False
 
     def set_dnd(self, serial: str, enable: bool) -> bool:
         """Toggle Do-Not-Disturb on the device."""
@@ -1181,6 +1224,10 @@ class Hp7Api:
                     coerced = self._coerce_bool(sw.get("enable"))
                     if coerced is not None:
                         out["privacy_on"] = coerced
+                elif s_type == self._WDR_SWITCH_TYPE:
+                    coerced = self._coerce_bool(sw.get("enable"))
+                    if coerced is not None:
+                        out["wdr_on"] = coerced
                 elif s_type == self._LABEL_LIGHT_SWITCH_TYPE:
                     coerced = self._coerce_bool(sw.get("enable"))
                     if coerced is not None:
@@ -1206,6 +1253,25 @@ class Hp7Api:
             coerced = self._coerce_bool(global_status)
             if coerced is not None:
                 out["defence_on"] = coerced
+            optionals = status.get("optionals") or {}
+            if isinstance(optionals, dict):
+                raw_img = optionals.get("image_para")
+                if isinstance(raw_img, str):
+                    try:
+                        raw_img = json.loads(raw_img)
+                    except ValueError:
+                        raw_img = None
+                if isinstance(raw_img, dict):
+                    parsed_img: dict[str, int] = {}
+                    for k in self._IMAGE_PARA_DEFAULTS:
+                        v = raw_img.get(k)
+                        if isinstance(v, (int, float)) and not isinstance(v, bool):
+                            iv = max(0, min(100, int(v)))
+                            parsed_img[k] = iv
+                            out[f"image_{k}"] = iv
+                    if parsed_img:
+                        merged = {**self._IMAGE_PARA_DEFAULTS, **parsed_img}
+                        self._image_para_cache[serial] = merged
         return out
 
     def get_status(

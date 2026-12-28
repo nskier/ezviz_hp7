@@ -662,11 +662,18 @@ def _derive_auth_addr(token: Any) -> str:
 
     api_url = str(token.get("api_url", "") if isinstance(token, dict) else "").strip()
     parsed = urlparse(api_url if "://" in api_url else f"https://{api_url}")
-    host = parsed.hostname or ""
+    host = (parsed.hostname or "").lower()
     prefix = "apii"
     suffix = ".ezvizlife.com"
     if host.startswith(prefix) and host.endswith(suffix):
         region = host[len(prefix) : -len(suffix)]
         if region:
             return f"https://{region}auth.ezvizlife.com"
+    # Russian regional API (apirus.ezvizru.com -> rusauth.ezvizru.com)
+    ru_suffix = ".ezvizru.com"
+    if host.startswith("api") and host.endswith(ru_suffix):
+        region = host[3 : -len(ru_suffix)]
+        if region:
+            return f"https://{region}auth.ezvizru.com"
+        return "https://auth.ezvizru.com"
     raise PyEzvizError("Missing authAddr in service URLs")

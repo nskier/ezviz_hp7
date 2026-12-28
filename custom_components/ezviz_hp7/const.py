@@ -56,17 +56,13 @@ STREAM_SOURCE_AUTO = "auto"
 STREAM_SOURCES = [STREAM_SOURCE_CLOUD, STREAM_SOURCE_LOCAL, STREAM_SOURCE_AUTO]
 
 # How the live view is delivered to the frontend:
-#   webrtc — HA Stream/go2rtc (HLS/WebRTC): has audio + low latency, but
-#            depends on go2rtc and can't show HEVC without a transcode.
-#   mjpeg  — a per-viewer ffmpeg decodes the stream to motion-JPEG: fully
-#            codec-agnostic (H.264/HEVC), no go2rtc, robust for multiple
-#            viewers, but no audio and one ffmpeg per viewer. Adapted from
-#            albrzmr's fork.
-#   auto   — probe the video codec once at startup and pick the mode:
-#            H.264 → webrtc (audio + low latency), HEVC → mjpeg (browsers
-#            can't show HEVC over WebRTC). Falls back to mjpeg (the safe,
-#            always-works choice) if the codec can't be determined. This is
-#            the default so users don't have to know their doorbell's codec.
+#   webrtc — built-in local RTSP server (H.264 + Opus + AAC + ONVIF two-way
+#            audio backchannel) fed directly to HA's native go2rtc / WebRTC /
+#            stream pipeline with zero external go2rtc.yaml wiring.
+#   mjpeg  — a per-viewer ffmpeg decodes the stream to motion-JPEG: codec-
+#            agnostic, no go2rtc, but no audio or talkback.
+#   auto   — resolves to webrtc via the built-in RTSP server (handles both
+#            H.264 passthrough and HEVC -> H.264 transcoding automatically).
 CONF_STREAM_MODE = "stream_mode"
 STREAM_MODE_AUTO = "auto"
 STREAM_MODE_WEBRTC = "webrtc"

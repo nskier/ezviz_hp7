@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 from homeassistant.components.number import NumberEntity, NumberMode
-from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.helpers.entity import DeviceInfo, EntityCategory
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
@@ -28,6 +29,25 @@ async def async_setup_entry(hass, entry, async_add_entities):
     entities.append(
         EzvizHp7ChimePirRingtone(coordinator, api, serial, model=model)
     )
+
+    cdata = coordinator.data or {}
+    for field, icon in (
+        ("sharpness", "mdi:image-filter-center-focus"),
+        ("brightness", "mdi:brightness-6"),
+        ("contrast", "mdi:contrast-box"),
+        ("saturation", "mdi:palette"),
+    ):
+        if cdata.get(f"image_{field}") is not None:
+            entities.append(
+                EzvizHp7ImageParamNumber(
+                    coordinator,
+                    api,
+                    serial,
+                    field=field,
+                    icon=icon,
+                    model=model,
+                )
+            )
 
     monitors: list[str] = []
     if isinstance(monitor_serial, str) and monitor_serial.strip():
@@ -248,3 +268,73 @@ class EzvizHp7ChimePirRingtone(_RingtoneBase):
             camera_state_key="chime_pir_ringtone",
             setter_name="set_chime_pir_ringtone",
         )
+
+
+class EzvizHp7ImageParamNumber(CoordinatorEntity, NumberEntity):
+    """Slider 0-100 for camera ISP image_para fields (sharpness, brightness, etc.)."""
+
+    _attr_has_entity_name = True
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_native_min_value = 0
+    _attr_native_max_value = 100
+    _attr_native_step = 1
+    _attr_mode = NumberMode.SLIDER
+
+    _OPTIMISTIC_GRACE = 20.0
+
+    def __init__(
+        self,
+        coordinator,
+        api,
+        serial: str,
+        *,
+        field: str,
+        icon: str,
+        model: str = "HP7",
+    ) -> None:
+        super().__init__(coordinator)
+        self._api = api
+        self._serial = serial
+        self._field = field
+        self._model = model
+        self._data_key = f"image_{field}"
+        self._attr_icon = icon
+        self._attr_translation_key = self._data_key
+        self._attr_unique_id = f"{DOMAIN}_{serial}_{self._data_key}"
+        self._opt_value: float | None = None
+        self._opt_until: float = 0.0
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        from .device_info import make_device_info
+        return make_device_info(self._serial, self._model)
+
+    @property
+    def native_value(self) -> float | None:
+        if time.monotonic() < self._opt_until and self._opt_value is not None:
+            return self._opt_value
+        val = (self.coordinator.data or {}).get(self._data_key)
+        if val is None:
+            return None
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return None
+
+    async def async_set_native_value(self, value: float) -> None:
+        target = max(0, min(100, int(round(value))))
+        ok = await self.hass.async_add_executor_job(
+            lambda: self._api.set_image_para(self._serial, **{self._field: target})
+        )
+        if ok:
+            self._opt_value = float(target)
+            self._opt_until = time.monotonic() + self._OPTIMISTIC_GRACE
+            self.async_write_ha_state()
+            await self.coordinator.async_request_refresh()
+        else:
+            _LOGGER.error(
+                "EZVIZ HP7: set_image_para(%s, %s=%d) failed",
+                self._serial,
+                self._field,
+                target,
+            )
