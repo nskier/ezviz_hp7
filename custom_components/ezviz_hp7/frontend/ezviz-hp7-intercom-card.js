@@ -21,7 +21,7 @@
  *   night_vision_entity: select.kukhnia_domofon_night_vision_mode # optional
  */
 
-const CARD_VERSION = "0.19.8";
+const CARD_VERSION = "0.19.9";
 // Calibrated gain references:
 // - Mic 100% = 0.25x linear gain (sweet spot for the HP7 doorbell speaker).
 // - Doorbell 100% = 2.0x linear gain (boosts quiet doorbell mic; up to 300% = 6.0x with limiter).
@@ -1729,7 +1729,12 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
   }
 
   set hass(hass) {
+    const prevCount = this._hass?.states ? Object.keys(this._hass.states).length : 0;
+    const nextCount = hass?.states ? Object.keys(hass.states).length : 0;
     this._hass = hass;
+    if (this._rendered && (prevCount === 0 || prevCount !== nextCount)) {
+      this._populateSelects();
+    }
   }
 
   _emit(patch) {
@@ -1738,6 +1743,7 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
     for (const k of ["title", "door_entity", "gate_entity", "wdr_entity", "night_vision_entity"]) {
       if (next[k] === "") delete next[k];
     }
+    const entityChanged = patch.entity !== undefined && patch.entity !== this._config.entity;
     this._config = {
       entity: "",
       title: "",
@@ -1753,6 +1759,9 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
       night_vision_entity: "",
       ...next,
     };
+    if (entityChanged && this._rendered) {
+      this._populateSelects();
+    }
     this.dispatchEvent(
       new CustomEvent("config-changed", {
         detail: { config: next },
@@ -1762,9 +1771,150 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
     );
   }
 
+  _entityLabel(entId) {
+    const st = this._hass?.states?.[entId];
+    const fn = st?.attributes?.friendly_name;
+    return fn && fn !== entId ? `${fn} (${entId})` : entId;
+  }
+
+  _sameDeviceIds() {
+    const camId = this._config.entity;
+    const matched = new Set();
+    if (!camId || !this._hass?.states) return matched;
+
+    const reg = this._hass.entities;
+    const camDevId = reg?.[camId]?.device_id;
+    if (camDevId) {
+      for (const [eid, meta] of Object.entries(reg)) {
+        if (meta?.device_id === camDevId) matched.add(eid);
+      }
+    }
+    const base = camId.replace(/^camera\./, "").replace(/_live$/, "");
+    if (base) {
+      for (const eid of Object.keys(this._hass.states)) {
+        const objId = eid.split(".")[1] || "";
+        if (objId === base || objId.startsWith(`${base}_`)) {
+          matched.add(eid);
+        }
+      }
+    }
+    return matched;
+  }
+
+  _fillEntitySelect(selectId, currentVal, { domains, optional = true, preferKeywords = [] }) {
+    const sel = this.shadowRoot?.getElementById(selectId);
+    if (!sel) return;
+    const states = this._hass?.states || {};
+    const sameDev = this._sameDeviceIds();
+
+    const matches = Object.keys(states).filter((eid) => {
+      const dom = eid.split(".")[0];
+      return domains.includes(dom);
+    });
+
+    const score = (eid) => {
+      const low = eid.toLowerCase();
+      let s = 0;
+      if (sameDev.has(eid)) s += 100;
+      for (let i = 0; i < preferKeywords.length; i++) {
+        if (low.includes(preferKeywords[i])) {
+          s += 20 - i;
+          break;
+        }
+      }
+      return s;
+    };
+
+    const primary = [];
+    const others = [];
+    for (const eid of matches) {
+      if (sameDev.has(eid)) primary.push(eid);
+      else others.push(eid);
+    }
+    const byScoreThenName = (a, b) => score(b) - score(a) || a.localeCompare(b);
+    primary.sort(byScoreThenName);
+    others.sort(byScoreThenName);
+
+    sel.innerHTML = "";
+    if (optional) {
+      const noneOpt = document.createElement("option");
+      noneOpt.value = "";
+      noneOpt.textContent = "— None —";
+      sel.appendChild(noneOpt);
+    } else if (!currentVal) {
+      const ph = document.createElement("option");
+      ph.value = "";
+      ph.textContent = "— Select camera —";
+      sel.appendChild(ph);
+    }
+
+    const addGroup = (label, list) => {
+      if (!list.length) return;
+      const grp = document.createElement("optgroup");
+      grp.label = label;
+      for (const eid of list) {
+        const opt = document.createElement("option");
+        opt.value = eid;
+        opt.textContent = this._entityLabel(eid);
+        grp.appendChild(opt);
+      }
+      sel.appendChild(grp);
+    };
+
+    if (primary.length && others.length) {
+      addGroup("This Doorbell", primary);
+      addGroup("Other Compatible Entities", others);
+    } else {
+      for (const eid of [...primary, ...others]) {
+        const opt = document.createElement("option");
+        opt.value = eid;
+        opt.textContent = this._entityLabel(eid);
+        sel.appendChild(opt);
+      }
+    }
+
+    // Preserve any configured entity that wasn't in the filtered list
+    if (currentVal && !matches.includes(currentVal)) {
+      const curOpt = document.createElement("option");
+      curOpt.value = currentVal;
+      curOpt.textContent = `${currentVal} (custom)`;
+      sel.appendChild(curOpt);
+    }
+    sel.value = currentVal || "";
+  }
+
+  _populateSelects() {
+    this._fillEntitySelect("ed-entity", this._config.entity || "", {
+      domains: ["camera"],
+      optional: false,
+      preferKeywords: ["_live", "domofon", "doorbell", "ezviz"],
+    });
+    this._fillEntitySelect("ed-door", this._config.door_entity || "", {
+      domains: ["button", "lock"],
+      optional: true,
+      preferKeywords: ["unlock_door", "door", "unlock", "lock"],
+    });
+    this._fillEntitySelect("ed-gate", this._config.gate_entity || "", {
+      domains: ["button", "lock", "cover"],
+      optional: true,
+      preferKeywords: ["unlock_gate", "gate", "unlock"],
+    });
+    this._fillEntitySelect("ed-wdr", this._config.wdr_entity || "", {
+      domains: ["switch"],
+      optional: true,
+      preferKeywords: ["wide_dynamic_range", "wdr"],
+    });
+    this._fillEntitySelect("ed-nv", this._config.night_vision_entity || "", {
+      domains: ["select", "switch"],
+      optional: true,
+      preferKeywords: ["night_vision", "infrared", "ir_light", "night"],
+    });
+  }
+
   _syncInputs() {
     const sr = this.shadowRoot;
     if (!sr) return;
+    this._populateSelects();
     const setVal = (id, v) => {
       const el = sr.getElementById(id);
       if (el && el.value !== String(v ?? "")) el.value = String(v ?? "");
@@ -1773,7 +1923,6 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
       const el = sr.getElementById(id);
       if (el) el.checked = Boolean(v);
     };
-    setVal("ed-entity", this._config.entity || "");
     setVal("ed-title", this._config.title || "");
 
     const sv = clampVolume(this._config.speaker_volume, 100, MAX_SPEAKER_PCT);
@@ -1789,11 +1938,6 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
     if (lbl) lbl.textContent = `${mv}%`;
     setChk("ed-pin-mic", this._config.pin_mic_volume);
     setChk("ed-show-mic", this._config.show_mic_slider !== false);
-
-    setVal("ed-door", this._config.door_entity || "");
-    setVal("ed-gate", this._config.gate_entity || "");
-    setVal("ed-wdr", this._config.wdr_entity || "");
-    setVal("ed-nv", this._config.night_vision_entity || "");
   }
 
   _render() {
@@ -1807,39 +1951,52 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
           flex-direction: column;
           gap: 12px;
           padding: 4px 0;
-          color: var(--primary-text-color);
-          font-family: var(--paper-font-body1_-_font-family, inherit);
+          color: var(--md-sys-color-on-surface, var(--primary-text-color));
+          font-family: var(--md-ref-typeface-plain, var(--paper-font-body1_-_font-family, inherit));
         }
         .section {
           display: flex;
           flex-direction: column;
           gap: 8px;
-          padding: 10px;
-          border-radius: 10px;
-          border: 1px solid var(--divider-color, rgba(127,127,127,0.25));
+          padding: 12px;
+          border-radius: var(--md-sys-shape-corner-large, 16px);
+          background: var(--md-sys-color-surface-container-high, rgba(127,127,127,0.08));
+          border: 1px solid var(--md-sys-color-outline-variant, var(--divider-color, rgba(127,127,127,0.25)));
         }
         .section-title {
           font-size: 13px;
           font-weight: 600;
-          opacity: 0.95;
+          color: var(--md-sys-color-on-surface, var(--primary-text-color));
         }
         .field {
           display: flex;
           flex-direction: column;
-          gap: 4px;
+          gap: 5px;
         }
         label {
           font-size: 13px;
           font-weight: 500;
-          opacity: 0.9;
+          color: var(--md-sys-color-on-surface-variant, var(--secondary-text-color));
         }
-        input[type="text"] {
-          padding: 8px 10px;
-          border-radius: 8px;
-          border: 1px solid var(--divider-color, rgba(127,127,127,0.35));
-          background: var(--card-background-color, transparent);
-          color: var(--primary-text-color);
+        input[type="text"],
+        select {
+          width: 100%;
+          box-sizing: border-box;
+          padding: 10px 12px;
+          border-radius: var(--md-sys-shape-corner-medium, 12px);
+          border: 1px solid var(--md-sys-color-outline-variant, var(--divider-color, rgba(127,127,127,0.35)));
+          background: var(--md-sys-color-surface-container-high, var(--card-background-color, #1e1f25));
+          color: var(--md-sys-color-on-surface, var(--primary-text-color));
+          font-family: inherit;
           font-size: 14px;
+        }
+        select {
+          cursor: pointer;
+        }
+        select option,
+        select optgroup {
+          background: var(--md-sys-color-surface-container, var(--card-background-color, #1e1f25));
+          color: var(--md-sys-color-on-surface, var(--primary-text-color));
         }
         .slider-row {
           display: flex;
@@ -1848,7 +2005,7 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
         }
         .slider-row input[type="range"] {
           flex: 1;
-          accent-color: var(--primary-color, #03a9f4);
+          accent-color: var(--md-sys-color-primary, var(--primary-color, #03a9f4));
         }
         .slider-val {
           min-width: 44px;
@@ -1861,17 +2018,22 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
           align-items: center;
           gap: 8px;
           font-size: 13px;
+          color: var(--md-sys-color-on-surface, var(--primary-text-color));
           cursor: pointer;
+        }
+        .chk input[type="checkbox"] {
+          accent-color: var(--md-sys-color-primary, var(--primary-color, #03a9f4));
         }
         .hint {
           font-size: 12px;
-          opacity: 0.72;
+          color: var(--md-sys-color-on-surface-variant, var(--secondary-text-color));
+          opacity: 0.85;
         }
       </style>
       <div class="form">
         <div class="field">
           <label for="ed-entity">Camera Entity (required)</label>
-          <input id="ed-entity" type="text" placeholder="camera.kukhnia_domofon_live" />
+          <select id="ed-entity"></select>
         </div>
         <div class="field">
           <label for="ed-title">Card Title</label>
@@ -1913,35 +2075,35 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
 
         <div class="field">
           <label for="ed-door">Unlock Door Entity (optional)</label>
-          <input id="ed-door" type="text" placeholder="button.kukhnia_domofon_unlock_door" />
+          <select id="ed-door"></select>
         </div>
         <div class="field">
           <label for="ed-gate">Unlock Gate Entity (optional)</label>
-          <input id="ed-gate" type="text" placeholder="button.kukhnia_domofon_unlock_gate" />
+          <select id="ed-gate"></select>
         </div>
         <div class="field">
           <label for="ed-wdr">WDR Switch Entity (optional)</label>
-          <input id="ed-wdr" type="text" placeholder="switch.kukhnia_domofon_wide_dynamic_range" />
+          <select id="ed-wdr"></select>
         </div>
         <div class="field">
           <label for="ed-nv">Night Vision Entity (optional)</label>
-          <input id="ed-nv" type="text" placeholder="select.kukhnia_domofon_night_vision_mode" />
+          <select id="ed-nv"></select>
         </div>
       </div>
     `;
 
     const sr = this.shadowRoot;
-    const bindText = (id, key) => {
+    const bindField = (id, key) => {
       sr.getElementById(id).addEventListener("change", (e) => {
         this._emit({ [key]: e.target.value.trim() });
       });
     };
-    bindText("ed-entity", "entity");
-    bindText("ed-title", "title");
-    bindText("ed-door", "door_entity");
-    bindText("ed-gate", "gate_entity");
-    bindText("ed-wdr", "wdr_entity");
-    bindText("ed-nv", "night_vision_entity");
+    bindField("ed-entity", "entity");
+    bindField("ed-title", "title");
+    bindField("ed-door", "door_entity");
+    bindField("ed-gate", "gate_entity");
+    bindField("ed-wdr", "wdr_entity");
+    bindField("ed-nv", "night_vision_entity");
 
     const spkEl = sr.getElementById("ed-spk-vol");
     const spkLbl = sr.getElementById("ed-spk-vol-lbl");
