@@ -31,7 +31,7 @@ import socket
 import struct
 import threading
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 import zlib
 
 from Crypto.Cipher import AES, ChaCha20
@@ -164,8 +164,14 @@ class TalkAudioTranscoder:
     ADTS or G.711).
     """
 
-    def __init__(self, target_audio_code: int = _AUDIO_CODE_AAC) -> None:
+    def __init__(
+        self,
+        target_audio_code: int = _AUDIO_CODE_AAC,
+        *,
+        mic_gain_getter: Callable[[], float] | None = None,
+    ) -> None:
         self._target_code = target_audio_code
+        self._mic_gain_getter = mic_gain_getter
         self._in_codec: str | None = None
         self._dec: Any = None
         self._enc: Any = None
@@ -279,12 +285,47 @@ class TalkAudioTranscoder:
 
         return self._drain_encoded()
 
+    def _apply_gain(self, frame: Any) -> Any:
+        if self._mic_gain_getter is None:
+            return frame
+        try:
+            gain = max(0.0, min(2.0, float(self._mic_gain_getter())))
+        except Exception:  # noqa: BLE001
+            return frame
+        if abs(gain - 1.0) <= 1e-3:
+            return frame
+        import av
+        import numpy as np
+
+        if self._target_fmt == "fltp":
+            arr = frame.to_ndarray() * np.float32(gain)
+            abs_a = np.abs(arr)
+            over = abs_a > 0.85
+            if np.any(over):
+                arr = np.where(
+                    over,
+                    np.sign(arr) * (0.85 + 0.13 * np.tanh((abs_a - 0.85) / 0.13)),
+                    arr,
+                ).astype(np.float32)
+            out_f = av.AudioFrame.from_ndarray(arr, format="fltp", layout="mono")
+            out_f.sample_rate = self._target_rate
+            return out_f
+        if self._target_fmt == "s16":
+            arr = np.clip(
+                frame.to_ndarray().astype(np.float32) * gain, -32768.0, 32767.0
+            ).astype(np.int16)
+            out_f = av.AudioFrame.from_ndarray(arr, format="s16", layout="mono")
+            out_f.sample_rate = self._target_rate
+            return out_f
+        return frame
+
     def _drain_encoded(self) -> list[bytes]:
         out: list[bytes] = []
         while self._fifo.samples >= self._frame_samples:
             ef = self._fifo.read(self._frame_samples)
             if ef is None:
                 break
+            ef = self._apply_gain(ef)
             ef.pts = self._pts
             self._pts += ef.samples
             for pkt in self._enc.encode(ef):
@@ -505,10 +546,18 @@ class Hp7TalkBridge:
     ``_TALK_IDLE_TIMEOUT`` seconds of silence or on explicit ``stop()``.
     """
 
-    def __init__(self, api: "Hp7Api", serial: str, channel: int = 1) -> None:
+    def __init__(
+        self,
+        api: "Hp7Api",
+        serial: str,
+        channel: int = 1,
+        *,
+        mic_gain_getter: Callable[[], float] | None = None,
+    ) -> None:
         self._api = api
         self._serial = serial
         self._channel = channel
+        self._mic_gain_getter = mic_gain_getter
 
         self._lock = threading.Lock()
         self._meta_cache: tuple[str, int, bytes, int, float] | None = None
@@ -713,7 +762,10 @@ class Hp7TalkBridge:
         try:
             sess = self._open_session()
             self._active = True
-            transcoder = TalkAudioTranscoder(target_audio_code=sess.audio_code)
+            transcoder = TalkAudioTranscoder(
+                target_audio_code=sess.audio_code,
+                mic_gain_getter=self._mic_gain_getter,
+            )
             pending_units: deque[bytes] = deque()
 
             # Discard stale RTP packets accumulated during the TCP+START

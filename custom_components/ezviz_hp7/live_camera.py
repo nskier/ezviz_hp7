@@ -2347,7 +2347,18 @@ async def async_setup_live_entities(
         from .rtsp_server import Hp7RtspServer
         from .talk import Hp7TalkBridge
 
-        talk_bridge = Hp7TalkBridge(api=api, serial=serial, channel=1)
+        data.setdefault("mic_volume_pct", 100.0)
+        talk_bridge = Hp7TalkBridge(
+            api=api,
+            serial=serial,
+            channel=1,
+            # Calibrated so 100% on Intercom Mic Volume = 0.25x linear gain,
+            # applied server-side for both browser WebRTC and HA Companion App
+            # native HTTP microphone streams.
+            mic_gain_getter=lambda d=data: (
+                float(d.get("mic_volume_pct", 100.0)) / 100.0
+            ) * 0.25,
+        )
         rtsp_server = Hp7RtspServer(
             relay=relay,
             talk_bridge=talk_bridge,

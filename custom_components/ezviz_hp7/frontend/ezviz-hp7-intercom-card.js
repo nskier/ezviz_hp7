@@ -20,7 +20,7 @@
  *   wdr_entity: switch.kukhnia_domofon_wide_dynamic_range  # optional
  */
 
-const CARD_VERSION = "0.19.6";
+const CARD_VERSION = "0.19.7";
 // Calibrated gain references:
 // - Mic 100% = 0.25x linear gain (sweet spot for the HP7 doorbell speaker).
 // - Doorbell 100% = 2.0x linear gain (boosts quiet doorbell mic; up to 300% = 6.0x with limiter).
@@ -59,6 +59,25 @@ class EzvizHp7IntercomCard extends HTMLElement {
     this._gainNode = null;
     this._audioSender = null;
     this._hasSendRecv = false;
+    this._appMicSessionId = null;
+    this._appMicReqId = 0;
+    this._appMicPending = false;
+    this._onAppMicStopped = (ev) => {
+      const detail = ev?.detail || {};
+      if (this._appMicSessionId && detail.session_id === this._appMicSessionId) {
+        this._clearAppMicListener();
+        this._appMicSessionId = null;
+        this._appMicPending = false;
+        this._talking = false;
+        this._handsFree = false;
+        this._updateTalkUi();
+        if (detail.code && detail.code !== "interrupted") {
+          this._setState("error", this._appMicErrorText(detail.code, detail.message));
+        } else if (this._pc?.connectionState === "connected") {
+          this._setState("live", "Live");
+        }
+      }
+    };
     this._talking = false;
     this._handsFree = false;
     this._muted = true; // Browser autoplay policy starts muted; tap unmute or talk unmutes
@@ -494,6 +513,7 @@ class EzvizHp7IntercomCard extends HTMLElement {
     this._teardownPlaybackAudio();
 
     if (releaseMic) {
+      this._stopAppMic();
       this._talking = false;
       this._handsFree = false;
       this._hasSendRecv = false;
@@ -519,10 +539,118 @@ class EzvizHp7IntercomCard extends HTMLElement {
   }
 
   // ---------------------------------------------------------------------------
-  // Microphone / GainNode / Push-to-Talk Controls
+  // Microphone / Companion App Native HTTP Mic / Push-to-Talk Controls
   // ---------------------------------------------------------------------------
 
+  _getExternalApp() {
+    return this._hass?.auth?.external || null;
+  }
+
+  _useAppMicrophone() {
+    const hasBrowserMic = Boolean(
+      window.isSecureContext && navigator.mediaDevices && navigator.mediaDevices.getUserMedia
+    );
+    const ext = this._getExternalApp();
+    return !hasBrowserMic && Boolean(ext?.config?.webrtc?.hasCameraMicrophoneStream);
+  }
+
+  _clearAppMicListener() {
+    window.removeEventListener("webrtc-stream-stopped", this._onAppMicStopped);
+  }
+
+  _appMicErrorText(code, message) {
+    switch (code) {
+      case "microphone_denied":
+        return "Microphone denied";
+      case "server_unavailable":
+        return "Server unavailable";
+      case "signaling_failed":
+        return "Mic signaling failed";
+      case "connection_failed":
+        return "Mic connection failed";
+      case "timeout":
+        return "Mic timed out";
+      default:
+        return message || "Mic error";
+    }
+  }
+
+  async _startAppMic() {
+    const ext = this._getExternalApp();
+    if (!ext || !this._config.entity) {
+      this._setState("error", "Mic requires HTTPS");
+      return;
+    }
+    const reqId = ++this._appMicReqId;
+    this._appMicPending = true;
+    this._talking = true;
+    this._updateTalkUi();
+    this._setState("connecting", "Connecting mic…");
+
+    try {
+      const res = await ext.sendMessage({
+        type: "webrtc/stream/start",
+        payload: {
+          stream_type: "microphone",
+          entity_id: this._config.entity,
+        },
+      });
+      const sessionId = res?.session_id;
+      if (reqId !== this._appMicReqId || !this._talking) {
+        if (sessionId) {
+          ext.fireMessage({
+            type: "webrtc/stream/stop",
+            payload: { session_id: sessionId },
+          });
+        }
+        return;
+      }
+      this._appMicPending = false;
+      this._appMicSessionId = sessionId;
+      window.addEventListener("webrtc-stream-stopped", this._onAppMicStopped);
+      this._setState("live", "Talking");
+    } catch (err) {
+      if (reqId !== this._appMicReqId) return;
+      this._appMicPending = false;
+      this._appMicSessionId = null;
+      this._talking = false;
+      this._handsFree = false;
+      this._updateTalkUi();
+      this._setState("error", this._appMicErrorText(err?.code, err?.message));
+    }
+  }
+
+  _stopAppMic() {
+    this._appMicReqId++;
+    this._appMicPending = false;
+    const sid = this._appMicSessionId;
+    if (sid) {
+      this._appMicSessionId = null;
+      this._clearAppMicListener();
+      const ext = this._getExternalApp();
+      if (ext) {
+        try {
+          ext.fireMessage({
+            type: "webrtc/stream/stop",
+            payload: { session_id: sid },
+          });
+        } catch (_e) {}
+      }
+    }
+  }
+
+  _hasServerMicGain() {
+    return Boolean(this._resolveVolumeEntity("mic"));
+  }
+
   _micLinearGain() {
+    // When bound to the HP7 integration's intercom_mic_volume entity, the
+    // server applies calibrated gain (100% = 0.25x) in talk.py for ALL paths
+    // (browser WebRTC + Companion App native HTTP mic), so keep browser gain
+    // at unity to avoid double attenuation.
+    if (this._hasServerMicGain()) {
+      return 1.0;
+    }
     return (this._micVolume / 100) * MIC_GAIN_REF;
   }
 
@@ -550,7 +678,7 @@ class EzvizHp7IntercomCard extends HTMLElement {
       return true;
     }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      this._setState("error", "Mic requires HTTPS");
+      this._setState("error", "Mic needs HTTPS or HA app");
       return false;
     }
     try {
@@ -611,6 +739,13 @@ class EzvizHp7IntercomCard extends HTMLElement {
     if (this._muted) {
       this._setMuted(false);
     }
+
+    // Native HA Companion App microphone path (works over plain local HTTP!)
+    if (this._useAppMicrophone()) {
+      await this._startAppMic();
+      return;
+    }
+
     const ok = await this._ensureMicTrack();
     if (!ok) return;
 
@@ -632,17 +767,18 @@ class EzvizHp7IntercomCard extends HTMLElement {
   }
 
   async _endTalking() {
-    if (!this._talking) return;
+    if (!this._talking && !this._appMicSessionId && !this._appMicPending) return;
     this._talking = false;
     this._handsFree = false;
     this._updateTalkUi();
+    this._stopAppMic();
     if (this._audioSender) {
       try {
         // replaceTrack(null) stops outgoing RTP completely so Cloud TTS auto-closes
         await this._audioSender.replaceTrack(null);
       } catch (_err) {}
     }
-    if (this._state === "live") {
+    if (this._pc?.connectionState === "connected") {
       this._setState("live", "Live");
     }
   }
@@ -952,9 +1088,21 @@ class EzvizHp7IntercomCard extends HTMLElement {
     // Sync cross-client volume levels from HA RestoreNumber entities unless pinned in card config
     let slidersDirty = false;
     const now = Date.now();
-    if (!this._config.pin_mic_volume && now > this._dragUntil.mic) {
-      const entId = this._resolveVolumeEntity("mic");
-      const st = entId ? this._hass.states[entId] : null;
+    const micEntId = this._resolveVolumeEntity("mic");
+    if (this._config.pin_mic_volume) {
+      // Keep server-side mic gain aligned with card's pinned mic_volume
+      if (micEntId && this._hass.states[micEntId]) {
+        const cur = Number(this._hass.states[micEntId].state);
+        if (Number.isFinite(cur) && Math.round(cur) !== this._micVolume && now > this._dragUntil.mic) {
+          this._dragUntil.mic = now + 2000;
+          const domain = micEntId.split(".")[0];
+          this._hass
+            .callService(domain, "set_value", { entity_id: micEntId, value: this._micVolume })
+            .catch(() => {});
+        }
+      }
+    } else if (now > this._dragUntil.mic) {
+      const st = micEntId ? this._hass.states[micEntId] : null;
       if (st) {
         const v = Number(st.state);
         if (Number.isFinite(v)) {

@@ -37,6 +37,8 @@ async def async_setup_entry(hass, entry, async_add_entities):
             default_value=100.0,
             max_value=200.0,
             model=model,
+            entry_data=data,
+            store_key="mic_volume_pct",
         )
     )
     entities.append(
@@ -380,15 +382,21 @@ class EzvizHp7StoredVolumeNumber(RestoreNumber):
         default_value: float = 100.0,
         max_value: float = 200.0,
         model: str = "HP7",
+        entry_data: dict[str, Any] | None = None,
+        store_key: str | None = None,
     ) -> None:
         self._serial = serial
         self._model = model
         self._default_value = float(default_value)
+        self._entry_data = entry_data
+        self._store_key = store_key
         self._attr_native_max_value = float(max_value)
         self._attr_icon = icon
         self._attr_translation_key = key
         self._attr_unique_id = f"{DOMAIN}_{serial}_{key}"
         self._attr_native_value = self._default_value
+        if self._entry_data is not None and self._store_key:
+            self._entry_data[self._store_key] = self._attr_native_value
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -402,9 +410,13 @@ class EzvizHp7StoredVolumeNumber(RestoreNumber):
             self._attr_native_value = float(
                 max(0, min(int(self._attr_native_max_value), round(float(last.native_value))))
             )
+        if self._entry_data is not None and self._store_key:
+            self._entry_data[self._store_key] = self._attr_native_value
 
     async def async_set_native_value(self, value: float) -> None:
         self._attr_native_value = float(
             max(0, min(int(self._attr_native_max_value), round(float(value))))
         )
+        if self._entry_data is not None and self._store_key:
+            self._entry_data[self._store_key] = self._attr_native_value
         self.async_write_ha_state()
