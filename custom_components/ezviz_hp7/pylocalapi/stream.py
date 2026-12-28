@@ -1067,19 +1067,27 @@ def _next_mpeg_ps_packet_start(data: bytes, start: int) -> int | None:
 def _find_nal_start_codes(
     data: bytes, start: int, end: int
 ) -> list[tuple[int, int]]:
-    """Find Annex B NAL start codes in ``data[start:end]``."""
+    """Find Annex B NAL start codes in ``data[start:end]`` (C-accelerated)."""
 
     positions: list[tuple[int, int]] = []
+    limit = end - 1
     i = start
-    while i < end - 3:
-        if data[i : i + 4] == ANNEX_B_LONG_START_CODE:
-            positions.append((i, 4))
-            i += 4
-        elif data[i : i + 3] == MPEG_START_CODE_PREFIX:
-            positions.append((i, 3))
-            i += 3
-        else:
-            i += 1
+    while i < limit:
+        idx = data.find(MPEG_START_CODE_PREFIX, i, limit)
+        if idx < 0:
+            break
+        if (
+            idx > start
+            and data[idx - 1] == 0
+            and (not positions or positions[-1][0] + positions[-1][1] <= idx - 1)
+        ):
+            if idx - 1 < end - 3:
+                positions.append((idx - 1, 4))
+            i = idx + 3
+            continue
+        if idx < end - 3:
+            positions.append((idx, 3))
+        i = idx + 3
     return positions
 
 
@@ -1320,6 +1328,8 @@ def decrypt_hikvision_ps_video(  # noqa: PLR0912, PLR0915
 
     if nalu_header_size != 0:
         output = bytearray(data)
+        cipher = _hikvision_aes_ecb_cipher(aes_key)
+        block_size = AES.block_size
         pending_block_positions: list[int] = []
         pending_block = bytearray()
         active_nal = False
@@ -1340,22 +1350,36 @@ def decrypt_hikvision_ps_video(  # noqa: PLR0912, PLR0915
             if remaining <= 0:
                 return
             decrypt_end = min(end, start + remaining)
-            for pos in range(start, decrypt_end):
-                pending_block_positions.append(pos)
-                pending_block.append(output[pos])
-                active_nal_decrypted += 1
-                if len(pending_block) != AES.block_size:
-                    continue
-                cipher = _hikvision_aes_ecb_cipher(aes_key)
-                decrypted = cipher.decrypt(bytes(pending_block))
-                for block_pos, decrypted_byte in zip(
-                    pending_block_positions,
-                    decrypted,
-                    strict=True,
-                ):
-                    output[block_pos] = decrypted_byte
-                pending_block_positions.clear()
-                pending_block.clear()
+            pos = start
+            if pending_block:
+                need = block_size - len(pending_block)
+                take = min(need, decrypt_end - pos)
+                pending_block.extend(output[pos : pos + take])
+                pending_block_positions.extend(range(pos, pos + take))
+                pos += take
+                active_nal_decrypted += take
+                if len(pending_block) == block_size:
+                    decrypted = cipher.decrypt(bytes(pending_block))
+                    for block_pos, decrypted_byte in zip(
+                        pending_block_positions,
+                        decrypted,
+                        strict=True,
+                    ):
+                        output[block_pos] = decrypted_byte
+                    pending_block_positions.clear()
+                    pending_block.clear()
+            avail = decrypt_end - pos
+            full_len = avail & ~(block_size - 1)
+            if full_len > 0:
+                output[pos : pos + full_len] = cipher.decrypt(
+                    bytes(output[pos : pos + full_len])
+                )
+                pos += full_len
+                active_nal_decrypted += full_len
+            if pos < decrypt_end:
+                pending_block.extend(output[pos:decrypt_end])
+                pending_block_positions.extend(range(pos, decrypt_end))
+                active_nal_decrypted += decrypt_end - pos
 
         def is_post_prefix_tail_lookalike(
             start_code_pos: int,

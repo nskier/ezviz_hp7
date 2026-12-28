@@ -337,6 +337,54 @@ def _has_param_sets(payload: bytes) -> bool:
     return any(m in payload for m in _PARAM_SET_MARKERS)
 
 
+def _slice_lan_keyframe_chunk(chunk: bytes) -> bytes:
+    """Slice a LAN MPEG-PS chunk to the pack header immediately before VPS/SPS."""
+    offs = [chunk.find(m) for m in _PARAM_SET_MARKERS]
+    offs = [o for o in offs if o >= 0]
+    if not offs:
+        return chunk
+    ps_off = min(offs)
+    pack_off = chunk.rfind(b"\x00\x00\x01\xba", 0, ps_off)
+    if pack_off >= 0:
+        return chunk[pack_off:]
+    return chunk
+
+
+def _strip_mpeg_ps_audio(data: bytes) -> bytes:
+    """Remove mislabelled 0xC0 audio PES packets from MPEG-PS so ffmpeg's
+    mpeg demuxer does not waste analyzeduration probing invalid MP2 frames."""
+    out = bytearray()
+    i = 0
+    n = len(data)
+    while i < n:
+        if i + 4 <= n and data[i] == 0 and data[i + 1] == 0 and data[i + 2] == 1:
+            sid = data[i + 3]
+            if sid == 0xBA and i + 14 <= n:
+                end = i + 14 + (data[i + 13] & 7)
+                if end <= n:
+                    out.extend(data[i:end])
+                    i = end
+                    continue
+            elif (
+                sid in (0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xE0)
+                or (0xC0 <= sid <= 0xEF)
+            ) and i + 6 <= n:
+                plen = (data[i + 4] << 8) | data[i + 5]
+                if plen > 0 and i + 6 + plen <= n:
+                    end = i + 6 + plen
+                    if sid != 0xC0:
+                        out.extend(data[i:end])
+                    i = end
+                    continue
+        nxt = data.find(b"\x00\x00\x01", i + 1)
+        if nxt < 0:
+            out.extend(data[i:])
+            break
+        out.extend(data[i:nxt])
+        i = nxt
+    return bytes(out)
+
+
 def _extract_param_sets(payload: bytes) -> bytes:
     """Return the parameter-set NALs in ``payload``, framing included.
 
@@ -690,6 +738,7 @@ class Hp7StreamRelay:
         self._q_last_drain: dict[int, float] = {}
         # Video queues currently waiting for a keyframe after saturating.
         self._q_resync: set[int] = set()
+        self._q_paired_audio: dict[int, "queue.Queue[Optional[bytes]]"] = {}
         self._warned_saturation = False
         self._warned_scrambled = False
         # Payload decryption (#47): key + carry-over buffer. A NAL can span
@@ -705,6 +754,7 @@ class Hp7StreamRelay:
         # sitting blank until the next keyframe. Guarded by _gop_lock
         # (updated from the broadcast reader thread, read at subscribe).
         self._gop_buf = bytearray()
+        self._gop_start_ts: float = 0.0
         # Most recent VPS/SPS/PPS seen, kept apart from the GOP buffer:
         # this firmware emits IDRs far more often than it repeats the
         # parameter sets, so a GOP that starts on an IDR still needs them
@@ -792,20 +842,30 @@ class Hp7StreamRelay:
         same CPU as the live one. Evicting them frees that up.
         """
         now = time.monotonic()
-        kf = video and _has_keyframe(item)
+        kf = video and (
+            _has_param_sets(item) if self._active_lan else _has_keyframe(item)
+        )
+        resync_item = _slice_lan_keyframe_chunk(item) if (kf and self._active_lan) else item
         for q in list(qs):
             qid = id(q)
+            put_item = item
             if video and qid in self._q_resync:
-                # Saturated earlier: skip everything until a keyframe so the
-                # decoder resumes on a decodable boundary instead of being
-                # handed a stream with holes punched mid-GOP (which freezes
-                # the picture on the last good frame while audio, carried on
-                # its own queue, keeps playing normally).
+                # Saturated earlier (or waiting for clean live keyframe):
+                # skip everything until a clean keyframe so the decoder
+                # resumes on a decodable boundary with zero stale backlog.
                 if not kf:
                     self._drops += 1
                     continue
                 self._q_resync.discard(qid)
-            if not self._put_latest(q, item) and video:
+                put_item = resync_item
+                paired_a = self._q_paired_audio.get(qid)
+                if paired_a is not None:
+                    try:
+                        while True:
+                            paired_a.get_nowait()
+                    except queue.Empty:
+                        pass
+            if not self._put_latest(q, put_item) and video:
                 if not self._warned_saturation:
                     self._warned_saturation = True
                     _LOGGER.warning(
@@ -923,43 +983,38 @@ class Hp7StreamRelay:
         separately and prepended at snapshot time.
         """
         with self._gop_lock:
-            if _has_param_sets(chunk):
+            has_ps = _has_param_sets(chunk)
+            if has_ps:
                 extracted = _extract_param_sets(chunk)
                 if extracted:
                     self._param_sets = extracted
-            if _has_keyframe(chunk):
+            is_restart = has_ps if self._active_lan else _has_keyframe(chunk)
+            if is_restart:
                 self._kf_markers_seen += 1
-                self._gop_buf = bytearray(chunk)
+                clean_chunk = (
+                    _slice_lan_keyframe_chunk(chunk) if self._active_lan else chunk
+                )
+                self._gop_buf = bytearray(clean_chunk)
+                self._gop_start_ts = time.monotonic()
             elif self._gop_buf:
                 if len(self._gop_buf) + len(chunk) > GOP_CACHE_MAX:
                     # Oversized GOP: drop and wait for the next keyframe —
                     # new viewers get the pre-cache behaviour for this GOP.
                     self._gop_buf = bytearray()
+                    self._gop_start_ts = 0.0
                 else:
                     self._gop_buf.extend(chunk)
 
     def _gop_snapshot(self) -> List[bytes]:
-        """Return a decodable GOP prefix as queue-sized chunks (#51).
-
-        Preloading a segment the decoder cannot start on is worse than
-        preloading nothing: ffmpeg burns through it emitting "Could not
-        find ref with POC n" for every frame and shows no picture anyway,
-        so the viewer waits for the next real keyframe regardless. Measured
-        on an HPD7 (V5.4.0): 27 undecodable frames replayed in 31 ms, then
-        10-12 s of black.
-
-        So only hand back a buffer that starts on a random-access point,
-        and prepend the last parameter sets when the buffer itself lacks
-        them.
-        """
+        """Return a decodable GOP prefix as queue-sized chunks (#51)."""
         with self._gop_lock:
             buf = bytes(self._gop_buf)
             params = self._param_sets
         if not buf or not _has_keyframe(buf):
             return []
         if not _has_param_sets(buf):
-            if not params:
-                # An IDR with no parameter sets anywhere is not decodable.
+            if self._active_lan or not params:
+                # Never prepend raw Annex-B parameter sets ahead of MPEG-PS.
                 return []
             buf = params + buf
         return [buf[i:i + RELAY_CHUNK] for i in range(0, len(buf), RELAY_CHUNK)]
@@ -984,8 +1039,29 @@ class Hp7StreamRelay:
             )
 
             self._decrypt_buf.extend(body)
+            # Resync to a valid MPEG-PS start code if decryption was enabled
+            # mid-packet; otherwise mpeg_ps_decryptable_prefix_length returns 0
+            # forever and wedges the entire broadcast stream.
+            if len(self._decrypt_buf) >= 4 and self._decrypt_buf[:3] != b"\x00\x00\x01":
+                sync = self._decrypt_buf.find(b"\x00\x00\x01\xba")
+                if sync < 0:
+                    sync = self._decrypt_buf.find(b"\x00\x00\x01")
+                if sync > 0:
+                    del self._decrypt_buf[:sync]
+                elif sync < 0:
+                    if len(self._decrypt_buf) > 3:
+                        del self._decrypt_buf[:-3]
+                    return b""
             n = mpeg_ps_decryptable_prefix_length(bytes(self._decrypt_buf))
             if n <= 0:
+                # Guard against a stray 00 00 01 inside a partial/unrecognised
+                # prefix wedging _mpeg_ps_complete_packet_ranges forever.
+                if len(self._decrypt_buf) > 131072:
+                    nxt = self._decrypt_buf.find(b"\x00\x00\x01\xba", 1)
+                    if nxt > 0:
+                        del self._decrypt_buf[:nxt]
+                    else:
+                        self._decrypt_buf.clear()
                 return b""
             chunk = bytes(self._decrypt_buf[:n])
             del self._decrypt_buf[:n]
@@ -1451,9 +1527,11 @@ class Hp7StreamRelay:
                     if not body:
                         continue
                     v_bytes += len(body)
-                    self._gop_update(body)
-                    self._ps_dump(body)
-                    self._fanout(self._sub_raw_qs, body, video=True)
+                    video_ps = _strip_mpeg_ps_audio(body)
+                    if video_ps:
+                        self._gop_update(video_ps)
+                        self._ps_dump(video_ps)
+                        self._fanout(self._sub_raw_qs, video_ps, video=True)
                     for stream_id, payload in parser.feed(body):
                         if stream_id == AUDIO_STREAM_ID and payload:
                             a_bytes += len(payload)
@@ -1656,12 +1734,26 @@ class Hp7StreamRelay:
         # feed; a queue.Full mid-preload truncates the replay and the viewer
         # just falls back to waiting for the next keyframe.
         gop = self._gop_snapshot()
+        with self._gop_lock:
+            gop_age_start = (
+                time.monotonic() - self._gop_start_ts
+                if self._gop_start_ts
+                else -1.0
+            )
         if lan:
-            for chunk in gop:
-                try:
-                    raw_q.put_nowait(chunk)
-                except queue.Full:
-                    break
+            # Only preload an ultra-fresh GOP (<=0.15s) to avoid injecting
+            # stale video ahead of live audio and locking in permanent lag.
+            # Otherwise wait for the next clean keyframe and drain paired audio.
+            preloaded_fresh = bool(gop) and (0.0 <= gop_age_start <= 0.15)
+            if preloaded_fresh:
+                for chunk in gop:
+                    try:
+                        raw_q.put_nowait(chunk)
+                    except queue.Full:
+                        break
+            else:
+                self._q_resync.add(id(raw_q))
+                self._q_paired_audio[id(raw_q)] = a_q
             now0 = time.monotonic()
             self._q_last_drain[id(raw_q)] = now0
             self._q_last_drain[id(a_q)] = now0
@@ -1739,36 +1831,17 @@ class Hp7StreamRelay:
                 cmd = [
                     self._ffmpeg_path,
                     "-hide_banner", "-loglevel", "error",
-                    # No +nobuffer on the input: nobuffer pins analyzeduration
-                    # to 0, so ffmpeg gives up before it sees a full HEVC IDR
-                    # with its VPS/SPS/PPS and can't determine the frame size
-                    # ("Could not find codec parameters ... unspecified size",
-                    # #39 HPD7). A large analyzeduration/probesize is a ceiling,
-                    # not a fixed wait — it starts as soon as params are known.
-                    "-fflags", "+genpts", "-flags", "low_delay",
-                    "-analyzeduration", "10000000", "-probesize", "10000000",
-                    # NO wall-clock re-timestamping on this input. It is a
-                    # real MPEG-PS container that already carries correct
-                    # timestamps; stamping by arrival instead collapses the
-                    # timeline, because the doorbell delivers over TCP faster
-                    # than realtime. Measured on a live capture: with
-                    # wallclock consecutive frames land ~11 us apart (15
-                    # frames inside one millisecond), so HA's stream worker
-                    # sees zero-duration frames and cannot build segments —
-                    # the picture freezes while the separately re-encoded
-                    # audio keeps playing. With +genpts alone the same
-                    # capture yields a clean 66.667 ms spacing (15 fps).
-                    # Wallclock stays on the raw elementary inputs below and
-                    # on the cloud path, which genuinely have no timestamps.
+                    # Audio 0xC0 has been stripped from the MPEG-PS input and
+                    # the stream starts cleanly on a pack+VPS+IDR boundary, so
+                    # a tight probe window suffices without the 10s wait.
+                    "-fflags", "+genpts+flush_packets", "-flags", "low_delay",
+                    "-analyzeduration", "250000", "-probesize", "250000",
                     "-f", "mpeg",
                     "-i", f"tcp://127.0.0.1:{raw_port}",
-                    "-analyzeduration", "200000", "-probesize", "200000",
+                    "-analyzeduration", "100000", "-probesize", "100000",
                     *wallclock,
                     "-f", "aac",
                     "-i", f"tcp://127.0.0.1:{a_port}",
-                    # Video from the raw MPEG-PS input (its mislabelled MP2
-                    # audio is ignored, not mapped); audio from the extracted
-                    # AAC input.
                     "-map", "0:v:0", "-map", "1:a:0",
                 ]
                 if lan_transcode:
@@ -1782,6 +1855,8 @@ class Hp7StreamRelay:
                 cmd += [
                     "-c:a", "aac", "-ar", "16000", "-ac", "1", "-b:a", "32k",
                     "-max_interleave_delta", "0",
+                    "-max_delay", "0",
+                    "-flush_packets", "1",
                     "-mpegts_flags", "+resend_headers",
                     "-pat_period", "1",
                     "-sdt_period", "1",
@@ -1955,6 +2030,8 @@ class Hp7StreamRelay:
                     qs.remove(q)
                 except ValueError:
                     pass
+            self._q_paired_audio.pop(id(raw_q), None)
+            self._q_resync.discard(id(raw_q))
             for lst in (v_listener, a_listener, raw_listener):
                 if lst is not None:
                     try:
