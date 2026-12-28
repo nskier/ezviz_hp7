@@ -147,13 +147,13 @@ class EzvizHp7IntercomCard extends HTMLElement {
     };
 
     pc.onicecandidate = (ev) => {
-      if (!ev.candidate || !ev.candidate.candidate) return;
+      if (this._pc !== pc || !ev.candidate || !ev.candidate.candidate) return;
       const candObj = ev.candidate.toJSON ? ev.candidate.toJSON() : {
         candidate: ev.candidate.candidate,
         sdpMid: ev.candidate.sdpMid,
         sdpMLineIndex: ev.candidate.sdpMLineIndex,
       };
-      if (this._sessionId) {
+      if (this._sessionId && this._remoteDescSet) {
         this._sendCandidate(candObj);
       } else {
         this._pendingCandidates.push(candObj);
@@ -211,14 +211,14 @@ class EzvizHp7IntercomCard extends HTMLElement {
     if (this._pc !== pc) return;
     if (msg.type === "session" && msg.session_id) {
       this._sessionId = msg.session_id;
-      const queued = this._pendingCandidates.splice(0);
-      for (const c of queued) {
-        this._sendCandidate(c);
-      }
     } else if (msg.type === "answer" && msg.answer) {
       try {
         await pc.setRemoteDescription({ type: "answer", sdp: msg.answer });
         this._remoteDescSet = true;
+        const queuedLocal = this._pendingCandidates.splice(0);
+        for (const c of queuedLocal) {
+          this._sendCandidate(c);
+        }
         const queuedRemote = this._pendingRemoteCandidates.splice(0);
         for (const rc of queuedRemote) {
           await this._addRemoteCandidate(pc, rc);
