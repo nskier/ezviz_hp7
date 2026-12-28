@@ -20,7 +20,7 @@
  *   wdr_entity: switch.kukhnia_domofon_wide_dynamic_range  # optional
  */
 
-const CARD_VERSION = "0.19.4";
+const CARD_VERSION = "0.19.5";
 // Calibrated so 100% on the Mic slider equals 0.25x linear gain (matching the
 // sweet spot for the HP7 doorbell speaker without wasting most of the slider).
 const MIC_GAIN_REF = 0.25;
@@ -875,6 +875,8 @@ class EzvizHp7IntercomCard extends HTMLElement {
     if (hf) {
       hf.classList.toggle("active", this._handsFree);
       hf.setAttribute("aria-pressed", String(this._handsFree));
+      hf.title = this._handsFree ? "End hands-free call" : "Start hands-free call";
+      hf.innerHTML = this._handsFree ? this._iconCallEnd() : this._iconCallStart();
     }
     this._setState(this._state, this._talking ? "Talking" : this._statusText);
   }
@@ -898,6 +900,7 @@ class EzvizHp7IntercomCard extends HTMLElement {
       if (pinBtn) {
         pinBtn.classList.toggle("pinned", locked);
         pinBtn.disabled = cfgPinned;
+        pinBtn.innerHTML = locked ? this._iconPin() : this._iconPinOutline();
         pinBtn.title = cfgPinned
           ? `${label} volume pinned at ${vol}% in card settings`
           : locked
@@ -1169,9 +1172,8 @@ class EzvizHp7IntercomCard extends HTMLElement {
           color: var(--md-sys-color-on-surface-variant, var(--secondary-text-color));
           white-space: nowrap;
         }
-        .vol-row .vol-lbl svg {
-          width: 17px;
-          height: 17px;
+        .vol-row .vol-lbl ha-icon {
+          --mdc-icon-size: 18px;
         }
         .vol-slider {
           -webkit-appearance: none;
@@ -1241,9 +1243,8 @@ class EzvizHp7IntercomCard extends HTMLElement {
           -webkit-tap-highlight-color: transparent;
           transition: background 0.15s ease, color 0.15s ease;
         }
-        .pin-btn svg {
-          width: 16px;
-          height: 16px;
+        .pin-btn ha-icon {
+          --mdc-icon-size: 16px;
         }
         .pin-btn.pinned {
           background: var(--md-sys-color-primary-container, var(--primary-color, #03a9f4));
@@ -1288,7 +1289,15 @@ class EzvizHp7IntercomCard extends HTMLElement {
           background: var(--md-sys-color-primary-container, var(--primary-color, #03a9f4));
           color: var(--md-sys-color-on-primary-container, #fff);
         }
-        svg { width: 20px; height: 20px; fill: currentColor; }
+        ha-icon {
+          --mdc-icon-size: 20px;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+        }
+        .hf-btn ha-icon {
+          --mdc-icon-size: 22px;
+        }
         @keyframes pulse {
           0%, 100% { opacity: 1; }
           50% { opacity: 0.35; }
@@ -1322,8 +1331,8 @@ class EzvizHp7IntercomCard extends HTMLElement {
               ${this._iconMic()}
               <span class="ptt-label">Hold to Talk</span>
             </button>
-            <button id="btn-handsfree" class="hf-btn" title="Toggle hands-free talk" aria-pressed="false">
-              ${this._iconMicToggle()}
+            <button id="btn-handsfree" class="hf-btn" title="Start hands-free call" aria-pressed="false">
+              ${this._iconCallStart()}
             </button>
           </div>
           <div id="speaker-row" class="vol-row">
@@ -1423,35 +1432,44 @@ class EzvizHp7IntercomCard extends HTMLElement {
     this._updateEntityStates();
   }
 
-  _iconMic() {
-    return `<svg viewBox="0 0 24 24"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/></svg>`;
+  _icon(name) {
+    return `<ha-icon icon="${name}"></ha-icon>`;
   }
-  _iconMicToggle() {
-    return `<svg viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V5a3 3 0 0 1 3-3m7 9c0 3.53-2.61 6.44-6 6.93V21h-2v-3.07c-3.39-.49-6-3.4-6-6.93h2a5 5 0 0 0 10 0h2m1.5-5.5L22 7l-3.5 3.5L17 9l3.5-3.5z"/></svg>`;
+  _iconMic() {
+    return this._icon("mdi:microphone");
+  }
+  _iconCallStart() {
+    return this._icon("mdi:phone");
+  }
+  _iconCallEnd() {
+    return this._icon("mdi:phone-hangup");
   }
   _iconPin() {
-    return `<svg viewBox="0 0 24 24"><path d="M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z"/></svg>`;
+    return this._icon("mdi:pin");
+  }
+  _iconPinOutline() {
+    return this._icon("mdi:pin-outline");
   }
   _iconVolumeOff() {
-    return `<svg viewBox="0 0 24 24"><path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51A8.8 8.8 0 0 0 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3 3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06a8.99 8.99 0 0 0 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4 9.91 6.09 12 8.18V4z"/></svg>`;
+    return this._icon("mdi:volume-off");
   }
   _iconVolumeOn() {
-    return `<svg viewBox="0 0 24 24"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>`;
+    return this._icon("mdi:volume-high");
   }
   _iconRefresh() {
-    return `<svg viewBox="0 0 24 24"><path d="M17.65 6.35A7.96 7.96 0 0 0 12 4a8 8 0 1 0 7.75 10h-2.09A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>`;
+    return this._icon("mdi:refresh");
   }
   _iconFullscreen() {
-    return `<svg viewBox="0 0 24 24"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>`;
+    return this._icon("mdi:fullscreen");
   }
   _iconLock() {
-    return `<svg viewBox="0 0 24 24"><path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6h2c0-1.66 1.34-3 3-3s3 1.34 3 3v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm0 12H6V10h12v10z"/></svg>`;
+    return this._icon("mdi:door-open");
   }
   _iconGate() {
-    return `<svg viewBox="0 0 24 24"><path d="M9 6v12H7V6h2m4 0v12h-2V6h2m4 0v12h-2V6h2m4 0v12h-2V6h2M5 6v12H3V6h2m16-2H3v2h18V4m0 14H3v2h18v-2z"/></svg>`;
+    return this._icon("mdi:gate");
   }
   _iconWdr() {
-    return `<svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 18V4a8 8 0 0 1 0 16z"/></svg>`;
+    return this._icon("mdi:contrast-circle");
   }
 }
 
