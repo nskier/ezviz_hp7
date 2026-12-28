@@ -33,6 +33,8 @@ async def async_setup_entry(hass, entry, async_add_entities):
     entities.append(EzvizHp7ChimePirSwitch(coordinator, api, serial, model=model))
     if (coordinator.data or {}).get("wdr_on") is not None:
         entities.append(EzvizHp7WdrSwitch(coordinator, api, serial, model))
+    if (coordinator.data or {}).get("infrared_light_on") is not None:
+        entities.append(EzvizHp7InfraredLightSwitch(coordinator, api, serial, model))
 
     # Per-monitor switches (multi-monitor for HP7 bifamigliare).
     monitors: list[str] = []
@@ -252,6 +254,24 @@ class EzvizHp7WdrSwitch(_BaseHp7Switch):
 
     async def async_turn_off(self, **kwargs) -> None:
         await self._async_apply(self._api.set_wdr, False)
+
+
+class EzvizHp7InfraredLightSwitch(_BaseHp7Switch):
+    """Infrared night-vision LEDs (INFRARED_LIGHT, switch type 10)."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_icon = "mdi:weather-night"
+
+    def __init__(self, coordinator, api, serial: str, model: str) -> None:
+        super().__init__(
+            coordinator, api, serial, model, "infrared_light", "infrared_light_on"
+        )
+
+    async def async_turn_on(self, **kwargs) -> None:
+        await self._async_apply(self._api.set_infrared_light, True)
+
+    async def async_turn_off(self, **kwargs) -> None:
+        await self._async_apply(self._api.set_infrared_light, False)
 
 
 class EzvizHp7LabelLightSwitch(_BaseHp7Switch):

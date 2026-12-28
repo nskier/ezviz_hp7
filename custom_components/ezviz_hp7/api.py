@@ -93,6 +93,7 @@ class Hp7Api:
         self._feature_logged: set[str] = set()
         self._switch_logged: set[str] = set()
         self._image_para_cache: dict[str, dict[str, int]] = {}
+        self._icr_dss_cache: dict[str, dict[str, Any]] = {}
 
 
     @property
@@ -641,6 +642,8 @@ class Hp7Api:
 
     # SwitchType.PRIVACY (camera blackout) = 7.
     _PRIVACY_SWITCH_TYPE = 7
+    # SwitchType.INFRARED_LIGHT (IR night vision LEDs) = 10.
+    _INFRARED_LIGHT_SWITCH_TYPE = 10
     # SwitchType.WIDE_DYNAMIC_RANGE (WDR) = 604.
     _WDR_SWITCH_TYPE = 604
     # SwitchType.CHIME_INDICATOR_LIGHT (HP7 doorbell label/name LED) = 611.
@@ -651,6 +654,57 @@ class Hp7Api:
         "saturation": 50,
         "sharpness": 50,
     }
+    _ICR_DSS_DEFAULTS: dict[str, Any] = {
+        "mode": 0,
+        "sensitivity": 0,
+        "autoTimeBegin": "00:00",
+        "autoTimeEnd": "00:00",
+    }
+    _NIGHT_VISION_MODES: dict[str, int] = {
+        "auto": 0,
+        "day": 1,
+        "night": 2,
+    }
+    _NIGHT_VISION_BY_CODE: dict[int, str] = {
+        0: "auto",
+        1: "day",
+        2: "night",
+    }
+
+    def set_infrared_light(self, serial: str, enable: bool) -> bool:
+        """Toggle IR night-vision LEDs (SWITCH 10)."""
+        self.ensure_client()
+        if not self._client:
+            return False
+        try:
+            self._client.switch_status(
+                serial,
+                self._INFRARED_LIGHT_SWITCH_TYPE,
+                bool(enable),
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("EZVIZ HP7: IR light switch_status failed: %s", exc)
+            return False
+
+    def set_night_vision_mode(self, serial: str, mode: str) -> bool:
+        """Set camera Day/Night ICR mode (auto=0, day=1, night=2)."""
+        code = self._NIGHT_VISION_MODES.get(str(mode).lower())
+        if code is None:
+            return False
+        self.ensure_client()
+        if not self._client:
+            return False
+        current = dict(self._icr_dss_cache.get(serial) or self._ICR_DSS_DEFAULTS)
+        current["mode"] = code
+        payload = json.dumps(current, separators=(",", ":"))
+        try:
+            self._client.set_common_key_value(serial, 1, "device_ICR_DSS", payload)
+            self._icr_dss_cache[serial] = current
+            return True
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("EZVIZ HP7: set_night_vision_mode failed: %s", exc)
+            return False
 
     def set_wdr(self, serial: str, enable: bool) -> bool:
         """Toggle Wide Dynamic Range (SWITCH 604)."""
@@ -1224,6 +1278,10 @@ class Hp7Api:
                     coerced = self._coerce_bool(sw.get("enable"))
                     if coerced is not None:
                         out["privacy_on"] = coerced
+                elif s_type == self._INFRARED_LIGHT_SWITCH_TYPE:
+                    coerced = self._coerce_bool(sw.get("enable"))
+                    if coerced is not None:
+                        out["infrared_light_on"] = coerced
                 elif s_type == self._WDR_SWITCH_TYPE:
                     coerced = self._coerce_bool(sw.get("enable"))
                     if coerced is not None:
@@ -1272,6 +1330,21 @@ class Hp7Api:
                     if parsed_img:
                         merged = {**self._IMAGE_PARA_DEFAULTS, **parsed_img}
                         self._image_para_cache[serial] = merged
+
+                raw_icr = optionals.get("device_ICR_DSS")
+                if isinstance(raw_icr, str):
+                    try:
+                        raw_icr = json.loads(raw_icr)
+                    except ValueError:
+                        raw_icr = None
+                if isinstance(raw_icr, dict):
+                    merged_icr = {**self._ICR_DSS_DEFAULTS, **raw_icr}
+                    self._icr_dss_cache[serial] = merged_icr
+                    mode_raw = merged_icr.get("mode")
+                    if isinstance(mode_raw, (int, float)) and not isinstance(mode_raw, bool):
+                        mode_name = self._NIGHT_VISION_BY_CODE.get(int(mode_raw))
+                        if mode_name is not None:
+                            out["night_vision_mode"] = mode_name
         return out
 
     def get_status(

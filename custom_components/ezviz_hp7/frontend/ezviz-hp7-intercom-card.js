@@ -18,9 +18,10 @@
  *   door_entity: button.kukhnia_domofon_unlock_door        # optional
  *   gate_entity: button.kukhnia_domofon_unlock_gate        # optional
  *   wdr_entity: switch.kukhnia_domofon_wide_dynamic_range  # optional
+ *   night_vision_entity: select.kukhnia_domofon_night_vision_mode # optional
  */
 
-const CARD_VERSION = "0.19.7";
+const CARD_VERSION = "0.19.8";
 // Calibrated gain references:
 // - Mic 100% = 0.25x linear gain (sweet spot for the HP7 doorbell speaker).
 // - Doorbell 100% = 2.0x linear gain (boosts quiet doorbell mic; up to 300% = 6.0x with limiter).
@@ -236,7 +237,7 @@ class EzvizHp7IntercomCard extends HTMLElement {
       throw new Error("Please specify a camera entity (e.g. entity: camera.ezviz_hp7_live)");
     }
     const prevEntity = this._config.entity;
-    const prevExtras = `${this._config.door_entity}|${this._config.gate_entity}|${this._config.wdr_entity}`;
+    const prevExtras = `${this._config.door_entity}|${this._config.gate_entity}|${this._config.wdr_entity}|${this._config.night_vision_entity}`;
     this._config = {
       title: "",
       auto_start: true,
@@ -254,7 +255,7 @@ class EzvizHp7IntercomCard extends HTMLElement {
     this._applyGain();
     this._applySpeakerVolume();
 
-    const nextExtras = `${this._config.door_entity}|${this._config.gate_entity}|${this._config.wdr_entity}`;
+    const nextExtras = `${this._config.door_entity}|${this._config.gate_entity}|${this._config.wdr_entity}|${this._config.night_vision_entity}`;
     if (!this._rendered || prevExtras !== nextExtras) {
       this._render();
     } else {
@@ -992,6 +993,24 @@ class EzvizHp7IntercomCard extends HTMLElement {
     this._hass.callService("switch", "toggle", { entity_id: entityId });
   }
 
+  _handleNightVisionToggle() {
+    const entityId = this._config.night_vision_entity;
+    if (!this._hass || !entityId) return;
+    const domain = entityId.split(".")[0];
+    if (domain === "select") {
+      const cur = (this._hass.states[entityId]?.state || "auto").toLowerCase();
+      // Cycle Auto -> Day (Color) -> Night (IR) -> Auto
+      const order = ["auto", "day", "night"];
+      const next = order[(order.indexOf(cur) + 1) % order.length];
+      this._hass.callService("select", "select_option", {
+        entity_id: entityId,
+        option: next,
+      });
+    } else {
+      this._hass.callService(domain, "toggle", { entity_id: entityId });
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // UI Rendering
   // ---------------------------------------------------------------------------
@@ -1078,6 +1097,35 @@ class EzvizHp7IntercomCard extends HTMLElement {
       const st = this._hass.states[this._config.wdr_entity];
       wdrBtn.classList.toggle("on", st?.state === "on");
     }
+    const nvBtn = this.shadowRoot?.getElementById("btn-nv");
+    if (nvBtn && this._config.night_vision_entity) {
+      const entId = this._config.night_vision_entity;
+      const st = this._hass.states[entId]?.state || "";
+      const domain = entId.split(".")[0];
+      if (domain === "select") {
+        const mode = st.toLowerCase();
+        const iconName =
+          mode === "day"
+            ? "mdi:white-balance-sunny"
+            : mode === "night"
+              ? "mdi:weather-night"
+              : "mdi:brightness-auto";
+        const label =
+          mode === "day" ? "Day" : mode === "night" ? "Night" : "Auto IR";
+        nvBtn.classList.toggle("on", mode === "day" || mode === "night");
+        const iconEl = nvBtn.querySelector("ha-icon");
+        if (iconEl && iconEl.getAttribute("icon") !== iconName) {
+          iconEl.setAttribute("icon", iconName);
+        }
+        const lblEl = nvBtn.querySelector(".lbl");
+        if (lblEl) lblEl.textContent = label;
+      } else {
+        const isOn = st === "on";
+        nvBtn.classList.toggle("on", isOn);
+        const lblEl = nvBtn.querySelector(".lbl");
+        if (lblEl) lblEl.textContent = isOn ? "IR On" : "IR Off";
+      }
+    }
     const titleEl = this.shadowRoot?.getElementById("card-title");
     if (titleEl) {
       const camSt = this._hass.states[this._config.entity];
@@ -1140,7 +1188,10 @@ class EzvizHp7IntercomCard extends HTMLElement {
     const extras = this.shadowRoot.getElementById("extras");
     if (extras) {
       extras.style.display =
-        this._config.door_entity || this._config.gate_entity || this._config.wdr_entity
+        this._config.door_entity ||
+        this._config.gate_entity ||
+        this._config.wdr_entity ||
+        this._config.night_vision_entity
           ? "flex"
           : "none";
     }
@@ -1153,6 +1204,7 @@ class EzvizHp7IntercomCard extends HTMLElement {
     const hasDoor = Boolean(this._config.door_entity);
     const hasGate = Boolean(this._config.gate_entity);
     const hasWdr = Boolean(this._config.wdr_entity);
+    const hasNv = Boolean(this._config.night_vision_entity);
 
     this.shadowRoot.innerHTML = `
       <style>
@@ -1179,6 +1231,11 @@ class EzvizHp7IntercomCard extends HTMLElement {
           height: 100%;
           object-fit: cover;
           display: block;
+          background: #000;
+        }
+        video:fullscreen,
+        video:-webkit-full-screen {
+          object-fit: contain !important;
           background: #000;
         }
         .overlay-top {
@@ -1504,10 +1561,11 @@ class EzvizHp7IntercomCard extends HTMLElement {
             <span id="mic-val" class="vol-val">${this._micVolume}%</span>
             <button id="btn-mic-pin" class="pin-btn" title="Pin mic volume">${this._iconPinOutline()}</button>
           </div>
-          <div id="extras" class="extras" style="display:${hasDoor || hasGate || hasWdr ? "flex" : "none"}">
+          <div id="extras" class="extras" style="display:${hasDoor || hasGate || hasWdr || hasNv ? "flex" : "none"}">
             ${hasDoor ? `<button id="btn-door" class="action-btn">${this._iconLock()}<span class="lbl">Unlock Door</span></button>` : ""}
             ${hasGate ? `<button id="btn-gate" class="action-btn">${this._iconGate()}<span class="lbl">Unlock Gate</span></button>` : ""}
             ${hasWdr ? `<button id="btn-wdr" class="action-btn">${this._iconWdr()}<span class="lbl">WDR</span></button>` : ""}
+            ${hasNv ? `<button id="btn-nv" class="action-btn">${this._icon("mdi:brightness-auto")}<span class="lbl">Auto IR</span></button>` : ""}
           </div>
         </div>
       </ha-card>
@@ -1584,6 +1642,10 @@ class EzvizHp7IntercomCard extends HTMLElement {
     if (wdrBtn) {
       wdrBtn.addEventListener("click", () => this._handleWdrToggle());
     }
+    const nvBtn = this.shadowRoot.getElementById("btn-nv");
+    if (nvBtn) {
+      nvBtn.addEventListener("click", () => this._handleNightVisionToggle());
+    }
 
     this._updateVolumeSlidersUi();
     this._updateEntityStates();
@@ -1656,6 +1718,7 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
       door_entity: "",
       gate_entity: "",
       wdr_entity: "",
+      night_vision_entity: "",
       ...config,
     };
     if (!this._rendered) {
@@ -1672,7 +1735,7 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
   _emit(patch) {
     const next = { ...this._config, ...patch };
     // Clean empty optional entity strings so YAML stays tidy
-    for (const k of ["title", "door_entity", "gate_entity", "wdr_entity"]) {
+    for (const k of ["title", "door_entity", "gate_entity", "wdr_entity", "night_vision_entity"]) {
       if (next[k] === "") delete next[k];
     }
     this._config = {
@@ -1687,6 +1750,7 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
       door_entity: "",
       gate_entity: "",
       wdr_entity: "",
+      night_vision_entity: "",
       ...next,
     };
     this.dispatchEvent(
@@ -1729,6 +1793,7 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
     setVal("ed-door", this._config.door_entity || "");
     setVal("ed-gate", this._config.gate_entity || "");
     setVal("ed-wdr", this._config.wdr_entity || "");
+    setVal("ed-nv", this._config.night_vision_entity || "");
   }
 
   _render() {
@@ -1858,6 +1923,10 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
           <label for="ed-wdr">WDR Switch Entity (optional)</label>
           <input id="ed-wdr" type="text" placeholder="switch.kukhnia_domofon_wide_dynamic_range" />
         </div>
+        <div class="field">
+          <label for="ed-nv">Night Vision Entity (optional)</label>
+          <input id="ed-nv" type="text" placeholder="select.kukhnia_domofon_night_vision_mode" />
+        </div>
       </div>
     `;
 
@@ -1872,6 +1941,7 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
     bindText("ed-door", "door_entity");
     bindText("ed-gate", "gate_entity");
     bindText("ed-wdr", "wdr_entity");
+    bindText("ed-nv", "night_vision_entity");
 
     const spkEl = sr.getElementById("ed-spk-vol");
     const spkLbl = sr.getElementById("ed-spk-vol-lbl");

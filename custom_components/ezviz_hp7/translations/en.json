@@ -177,6 +177,9 @@
       },
       "wdr": {
         "name": "Wide Dynamic Range"
+      },
+      "infrared_light": {
+        "name": "Infrared Light"
       }
     },
     "camera": {
@@ -223,6 +226,16 @@
       },
       "intercom_speaker_volume": {
         "name": "Intercom Speaker Volume"
+      }
+    },
+    "select": {
+      "night_vision_mode": {
+        "name": "Night Vision Mode",
+        "state": {
+          "auto": "Auto",
+          "day": "Day (Color)",
+          "night": "Night (IR)"
+        }
       }
     }
   },
