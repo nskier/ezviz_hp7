@@ -217,6 +217,12 @@
       },
       "image_saturation": {
         "name": "Saturation"
+      },
+      "intercom_mic_volume": {
+        "name": "Intercom Mic Volume"
+      },
+      "intercom_speaker_volume": {
+        "name": "Intercom Speaker Volume"
       }
     }
   },

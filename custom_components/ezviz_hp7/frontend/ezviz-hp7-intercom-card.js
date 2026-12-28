@@ -9,17 +9,20 @@
  *   type: custom:ezviz-hp7-intercom-card
  *   entity: camera.kukhnia_domofon_live
  *   title: Doorbell
- *   mic_volume: 150              # 0-300 (%), default 100
+ *   mic_volume: 25               # 0-300 (%), default 100
  *   pin_mic_volume: false        # true = pin to mic_volume & lock slider
- *   show_mic_slider: true        # false = hide slider on card
+ *   show_mic_slider: true        # false = hide mic slider on card
+ *   speaker_volume: 100          # 0-300 (%), doorbell playback volume
+ *   pin_speaker_volume: false    # true = pin to speaker_volume & lock slider
+ *   show_speaker_slider: true    # false = hide doorbell volume slider
  *   door_entity: button.kukhnia_domofon_unlock_door        # optional
  *   gate_entity: button.kukhnia_domofon_unlock_gate        # optional
  *   wdr_entity: switch.kukhnia_domofon_wide_dynamic_range  # optional
  */
 
-const CARD_VERSION = "0.19.2";
+const CARD_VERSION = "0.19.3";
 
-function clampMicVolume(val, fallback = 100) {
+function clampVolume(val, fallback = 100) {
   const n = Number(val);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(0, Math.min(300, Math.round(n)));
@@ -48,8 +51,19 @@ class EzvizHp7IntercomCard extends HTMLElement {
     this._talking = false;
     this._handsFree = false;
     this._muted = true; // Browser autoplay policy starts muted; tap unmute or talk unmutes
+
+    this._playbackCtx = null;
+    this._playbackSource = null;
+    this._playbackGain = null;
+    this._playbackTrackId = null;
+
     this._micVolume = 100;
     this._micLocked = false;
+    this._speakerVolume = 100;
+    this._speakerLocked = false;
+    this._dragUntil = { mic: 0, speaker: 0 };
+    this._syncTimers = { mic: null, speaker: null };
+
     this._state = "idle"; // idle | connecting | live | error
     this._statusText = "Connecting…";
     this._reconnectTimer = null;
@@ -68,72 +82,122 @@ class EzvizHp7IntercomCard extends HTMLElement {
       mic_volume: 100,
       pin_mic_volume: false,
       show_mic_slider: true,
+      speaker_volume: 100,
+      pin_speaker_volume: false,
+      show_speaker_slider: true,
     };
   }
 
-  _storageKey() {
-    return `ezviz_hp7_mic_vol:${this._config.entity || "default"}`;
+  _storageKey(kind) {
+    return `ezviz_hp7_${kind}_vol:${this._config.entity || "default"}`;
   }
 
-  _loadInitialMicVolume() {
-    const hasConfigured =
-      this._config.mic_volume !== undefined &&
-      this._config.mic_volume !== null &&
-      this._config.mic_volume !== "";
-    const configured = clampMicVolume(this._config.mic_volume, 100);
-    const pinned = Boolean(this._config.pin_mic_volume);
-    this._micLocked = pinned;
+  _resolveVolumeEntity(kind) {
+    const explicit = this._config[`${kind}_volume_entity`];
+    if (explicit) return explicit;
+    if (!this._hass?.states || !this._config.entity) return null;
+    const cam = this._config.entity;
+    const base = cam.replace(/^camera\./, "").replace(/_live$/, "");
+    const candidate = `number.${base}_intercom_${kind}_volume`;
+    return this._hass.states[candidate] ? candidate : null;
+  }
 
-    if (pinned || hasConfigured) {
-      // When pinned in card settings, always honor the configured level.
-      // When configured without pin, prefer any user-adjusted localStorage value
-      // only if the config value hasn't changed; otherwise use configured value.
-      if (pinned) {
-        this._micVolume = configured;
+  _loadInitialVolume(kind) {
+    const cfgKey = `${kind}_volume`;
+    const pinKey = `pin_${kind}_volume`;
+    const volField = kind === "mic" ? "_micVolume" : "_speakerVolume";
+    const lockField = kind === "mic" ? "_micLocked" : "_speakerLocked";
+
+    const rawCfg = this._config[cfgKey];
+    const hasConfigured = rawCfg !== undefined && rawCfg !== null && rawCfg !== "";
+    const configured = clampVolume(rawCfg, 100);
+    const pinned = Boolean(this._config[pinKey]);
+    this[lockField] = pinned;
+
+    if (pinned) {
+      this[volField] = configured;
+      return;
+    }
+
+    // Prefer HA server-side entity state (cross-client persistence) if present
+    const entId = this._resolveVolumeEntity(kind);
+    if (entId && this._hass?.states?.[entId]) {
+      const n = Number(this._hass.states[entId].state);
+      if (Number.isFinite(n)) {
+        this[volField] = clampVolume(n, configured);
+        try {
+          const raw = localStorage.getItem(this._storageKey(kind));
+          if (raw) this[lockField] = Boolean(JSON.parse(raw)?.locked);
+        } catch (_e) {}
         return;
       }
+    }
+
+    if (hasConfigured) {
       try {
-        const raw = localStorage.getItem(this._storageKey());
+        const raw = localStorage.getItem(this._storageKey(kind));
         if (raw) {
           const parsed = JSON.parse(raw);
           if (parsed && parsed.base === configured && Number.isFinite(parsed.vol)) {
-            this._micVolume = clampMicVolume(parsed.vol, configured);
-            this._micLocked = Boolean(parsed.locked);
+            this[volField] = clampVolume(parsed.vol, configured);
+            this[lockField] = Boolean(parsed.locked);
             return;
           }
         }
       } catch (_e) {}
-      this._micVolume = configured;
+      this[volField] = configured;
       return;
     }
 
     try {
-      const raw = localStorage.getItem(this._storageKey());
+      const raw = localStorage.getItem(this._storageKey(kind));
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && Number.isFinite(parsed.vol)) {
-          this._micVolume = clampMicVolume(parsed.vol, 100);
-          this._micLocked = Boolean(parsed.locked);
+          this[volField] = clampVolume(parsed.vol, 100);
+          this[lockField] = Boolean(parsed.locked);
           return;
         }
       }
     } catch (_e) {}
-    this._micVolume = 100;
+    this[volField] = 100;
   }
 
-  _saveMicVolumeState() {
-    if (this._config.pin_mic_volume) return;
+  _saveVolumeState(kind, pushToHa = false, immediate = false) {
+    const pinKey = `pin_${kind}_volume`;
+    if (this._config[pinKey]) return;
+    const vol = kind === "mic" ? this._micVolume : this._speakerVolume;
+    const locked = kind === "mic" ? this._micLocked : this._speakerLocked;
     try {
-      const base = clampMicVolume(this._config.mic_volume, 100);
+      const base = clampVolume(this._config[`${kind}_volume`], 100);
       localStorage.setItem(
-        this._storageKey(),
-        JSON.stringify({
-          vol: this._micVolume,
-          locked: this._micLocked,
-          base,
-        })
+        this._storageKey(kind),
+        JSON.stringify({ vol, locked, base })
       );
     } catch (_e) {}
+
+    if (pushToHa) {
+      const entId = this._resolveVolumeEntity(kind);
+      if (entId && this._hass) {
+        if (this._syncTimers[kind]) {
+          clearTimeout(this._syncTimers[kind]);
+          this._syncTimers[kind] = null;
+        }
+        const send = () => {
+          this._syncTimers[kind] = null;
+          const domain = entId.split(".")[0];
+          const cur = kind === "mic" ? this._micVolume : this._speakerVolume;
+          this._hass
+            .callService(domain, "set_value", { entity_id: entId, value: cur })
+            .catch(() => {});
+        };
+        if (immediate) {
+          send();
+        } else {
+          this._syncTimers[kind] = setTimeout(send, 160);
+        }
+      }
+    }
   }
 
   setConfig(config) {
@@ -149,10 +213,15 @@ class EzvizHp7IntercomCard extends HTMLElement {
       mic_volume: 100,
       pin_mic_volume: false,
       show_mic_slider: true,
+      speaker_volume: 100,
+      pin_speaker_volume: false,
+      show_speaker_slider: true,
       ...config,
     };
-    this._loadInitialMicVolume();
+    this._loadInitialVolume("mic");
+    this._loadInitialVolume("speaker");
     this._applyGain();
+    this._applySpeakerVolume();
 
     const nextExtras = `${this._config.door_entity}|${this._config.gate_entity}|${this._config.wdr_entity}`;
     if (!this._rendered || prevExtras !== nextExtras) {
@@ -181,6 +250,12 @@ class EzvizHp7IntercomCard extends HTMLElement {
   }
 
   disconnectedCallback() {
+    for (const k of ["mic", "speaker"]) {
+      if (this._syncTimers[k]) {
+        clearTimeout(this._syncTimers[k]);
+        this._syncTimers[k] = null;
+      }
+    }
     this._teardown(true);
   }
 
@@ -226,7 +301,7 @@ class EzvizHp7IntercomCard extends HTMLElement {
     const videoEl = this.shadowRoot.getElementById("video");
     if (videoEl) {
       videoEl.srcObject = mediaStream;
-      videoEl.muted = this._muted;
+      this._applySpeakerVolume();
     }
 
     pc.ontrack = (ev) => {
@@ -237,6 +312,9 @@ class EzvizHp7IntercomCard extends HTMLElement {
       }
       if (videoEl) {
         videoEl.play().catch(() => {});
+      }
+      if (ev.track?.kind === "audio" || mediaStream.getAudioTracks().length > 0) {
+        this._applySpeakerVolume();
       }
     };
 
@@ -401,6 +479,7 @@ class EzvizHp7IntercomCard extends HTMLElement {
     this._pendingCandidates = [];
     this._pendingRemoteCandidates = [];
     this._audioSender = null;
+    this._teardownPlaybackAudio();
 
     if (releaseMic) {
       this._talking = false;
@@ -560,14 +639,121 @@ class EzvizHp7IntercomCard extends HTMLElement {
     }
   }
 
+  _teardownPlaybackAudio() {
+    if (this._playbackCtx) {
+      try {
+        this._playbackCtx.close();
+      } catch (_e) {}
+    }
+    this._playbackCtx = null;
+    this._playbackSource = null;
+    this._playbackGain = null;
+    this._playbackTrackId = null;
+  }
+
+  _applySpeakerVolume() {
+    const videoEl = this.shadowRoot?.getElementById("video");
+    if (!videoEl) return;
+
+    const eff = this._muted ? 0 : this._speakerVolume;
+    if (eff <= 0) {
+      videoEl.muted = true;
+      if (this._playbackGain && this._playbackCtx) {
+        try {
+          this._playbackGain.gain.setTargetAtTime(0, this._playbackCtx.currentTime, 0.015);
+        } catch (_e) {
+          this._playbackGain.gain.value = 0;
+        }
+      }
+      return;
+    }
+
+    if (eff <= 100) {
+      // Native <video> volume for 0-100%: zero extra latency and avoids Chrome
+      // WebRTC-WebAudio silence quirks.
+      if (this._playbackGain && this._playbackCtx) {
+        try {
+          this._playbackGain.gain.setTargetAtTime(0, this._playbackCtx.currentTime, 0.015);
+        } catch (_e) {
+          this._playbackGain.gain.value = 0;
+        }
+      }
+      try {
+        videoEl.volume = eff / 100;
+      } catch (_e) {}
+      videoEl.muted = false;
+      videoEl.play().catch(() => {});
+      return;
+    }
+
+    // Boost (>100%): route remote WebRTC audio track through Web Audio GainNode
+    // + soft limiter while keeping <video> muted (satisfies Chrome's remote
+    // MediaStream decoding requirement without double playback).
+    const stream = videoEl.srcObject;
+    const audioTrack = stream?.getAudioTracks?.()?.[0] || null;
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!audioTrack || !AudioCtx) {
+      try {
+        videoEl.volume = 1.0;
+      } catch (_e) {}
+      videoEl.muted = false;
+      videoEl.play().catch(() => {});
+      return;
+    }
+
+    try {
+      if (!this._playbackCtx || this._playbackTrackId !== audioTrack.id) {
+        this._teardownPlaybackAudio();
+        const ctx = new AudioCtx();
+        const src = ctx.createMediaStreamSource(new MediaStream([audioTrack]));
+        const gain = ctx.createGain();
+        gain.gain.value = eff / 100;
+        const limiter = ctx.createDynamicsCompressor();
+        limiter.threshold.value = -6;
+        limiter.knee.value = 12;
+        limiter.ratio.value = 12;
+        limiter.attack.value = 0.003;
+        limiter.release.value = 0.1;
+        src.connect(gain);
+        gain.connect(limiter);
+        limiter.connect(ctx.destination);
+        this._playbackCtx = ctx;
+        this._playbackSource = src;
+        this._playbackGain = gain;
+        this._playbackTrackId = audioTrack.id;
+      }
+      if (this._playbackCtx.state === "suspended") {
+        this._playbackCtx.resume().catch(() => {});
+      }
+      try {
+        this._playbackGain.gain.setTargetAtTime(
+          eff / 100,
+          this._playbackCtx.currentTime,
+          0.015
+        );
+      } catch (_e) {
+        this._playbackGain.gain.value = eff / 100;
+      }
+      videoEl.muted = true;
+      videoEl.play().catch(() => {});
+    } catch (_err) {
+      try {
+        videoEl.volume = 1.0;
+      } catch (_e) {}
+      videoEl.muted = false;
+      videoEl.play().catch(() => {});
+    }
+  }
+
   _setMuted(muted) {
     this._muted = muted;
-    const videoEl = this.shadowRoot.getElementById("video");
-    if (videoEl) {
-      videoEl.muted = muted;
-      if (!muted) videoEl.play().catch(() => {});
+    if (!muted && this._speakerVolume === 0 && !this._speakerLocked) {
+      this._speakerVolume = 50;
+      this._saveVolumeState("speaker", true, true);
+      this._updateVolumeSlidersUi();
     }
-    const btn = this.shadowRoot.getElementById("btn-mute");
+    this._applySpeakerVolume();
+    const btn = this.shadowRoot?.getElementById("btn-mute");
     if (btn) {
       btn.setAttribute("aria-pressed", String(!muted));
       btn.title = muted ? "Unmute doorbell audio" : "Mute doorbell audio";
@@ -575,22 +761,45 @@ class EzvizHp7IntercomCard extends HTMLElement {
     }
   }
 
-  _setMicVolume(value) {
+  _setMicVolume(value, immediate = false) {
     if (this._micLocked) return;
-    this._micVolume = clampMicVolume(value, 100);
+    this._dragUntil.mic = Date.now() + 1500;
+    this._micVolume = clampVolume(value, 100);
     this._applyGain();
-    this._saveMicVolumeState();
-    this._updateMicSliderUi();
+    this._saveVolumeState("mic", true, immediate);
+    this._updateVolumeSlidersUi();
   }
 
   _toggleMicPin() {
-    if (this._config.pin_mic_volume) {
-      // Pinned via card settings — keep locked at configured value
-      return;
-    }
+    if (this._config.pin_mic_volume) return;
     this._micLocked = !this._micLocked;
-    this._saveMicVolumeState();
-    this._updateMicSliderUi();
+    this._saveVolumeState("mic", false);
+    this._updateVolumeSlidersUi();
+  }
+
+  _setSpeakerVolume(value, immediate = false) {
+    if (this._speakerLocked) return;
+    this._dragUntil.speaker = Date.now() + 1500;
+    this._speakerVolume = clampVolume(value, 100);
+    if (this._speakerVolume > 0 && this._muted) {
+      this._muted = false;
+      const btn = this.shadowRoot?.getElementById("btn-mute");
+      if (btn) {
+        btn.setAttribute("aria-pressed", "true");
+        btn.title = "Mute doorbell audio";
+        btn.innerHTML = this._iconVolumeOn();
+      }
+    }
+    this._applySpeakerVolume();
+    this._saveVolumeState("speaker", true, immediate);
+    this._updateVolumeSlidersUi();
+  }
+
+  _toggleSpeakerPin() {
+    if (this._config.pin_speaker_volume) return;
+    this._speakerLocked = !this._speakerLocked;
+    this._saveVolumeState("speaker", false);
+    this._updateVolumeSlidersUi();
   }
 
   // ---------------------------------------------------------------------------
@@ -661,30 +870,46 @@ class EzvizHp7IntercomCard extends HTMLElement {
     this._setState(this._state, this._talking ? "Talking" : this._statusText);
   }
 
-  _updateMicSliderUi() {
-    const row = this.shadowRoot?.getElementById("mic-row");
-    const slider = this.shadowRoot?.getElementById("mic-slider");
-    const valEl = this.shadowRoot?.getElementById("mic-val");
-    const pinBtn = this.shadowRoot?.getElementById("btn-mic-pin");
-    const show = this._config.show_mic_slider !== false;
-    if (row) row.style.display = show ? "flex" : "none";
-    if (slider) {
-      slider.value = String(this._micVolume);
-      slider.disabled = this._micLocked;
-    }
-    if (valEl) {
-      valEl.textContent = `${this._micVolume}%`;
-    }
-    if (pinBtn) {
-      const cfgPinned = Boolean(this._config.pin_mic_volume);
-      pinBtn.classList.toggle("pinned", this._micLocked);
-      pinBtn.disabled = cfgPinned;
-      pinBtn.title = cfgPinned
-        ? `Mic volume pinned at ${this._micVolume}% in card settings`
-        : this._micLocked
-          ? "Unpin mic volume slider"
-          : "Pin current mic volume";
-    }
+  _updateVolumeSlidersUi() {
+    const updateOne = (kind, vol, locked, show, cfgPinned, label) => {
+      const row = this.shadowRoot?.getElementById(`${kind}-row`);
+      const slider = this.shadowRoot?.getElementById(`${kind}-slider`);
+      const valEl = this.shadowRoot?.getElementById(`${kind}-val`);
+      const pinBtn = this.shadowRoot?.getElementById(`btn-${kind}-pin`);
+      if (row) row.style.display = show ? "flex" : "none";
+      if (slider) {
+        slider.value = String(vol);
+        slider.disabled = locked;
+      }
+      if (valEl) {
+        valEl.textContent = `${vol}%`;
+      }
+      if (pinBtn) {
+        pinBtn.classList.toggle("pinned", locked);
+        pinBtn.disabled = cfgPinned;
+        pinBtn.title = cfgPinned
+          ? `${label} volume pinned at ${vol}% in card settings`
+          : locked
+            ? `Unpin ${label.toLowerCase()} volume slider`
+            : `Pin current ${label.toLowerCase()} volume`;
+      }
+    };
+    updateOne(
+      "speaker",
+      this._speakerVolume,
+      this._speakerLocked,
+      this._config.show_speaker_slider !== false,
+      Boolean(this._config.pin_speaker_volume),
+      "Doorbell"
+    );
+    updateOne(
+      "mic",
+      this._micVolume,
+      this._micLocked,
+      this._config.show_mic_slider !== false,
+      Boolean(this._config.pin_mic_volume),
+      "Mic"
+    );
   }
 
   _updateEntityStates() {
@@ -700,6 +925,43 @@ class EzvizHp7IntercomCard extends HTMLElement {
       titleEl.textContent =
         this._config.title || camSt?.attributes?.friendly_name || "EZVIZ Intercom";
     }
+
+    // Sync cross-client volume levels from HA RestoreNumber entities unless pinned in card config
+    let slidersDirty = false;
+    const now = Date.now();
+    if (!this._config.pin_mic_volume && now > this._dragUntil.mic) {
+      const entId = this._resolveVolumeEntity("mic");
+      const st = entId ? this._hass.states[entId] : null;
+      if (st) {
+        const v = Number(st.state);
+        if (Number.isFinite(v)) {
+          const clamped = clampVolume(v, this._micVolume);
+          if (clamped !== this._micVolume) {
+            this._micVolume = clamped;
+            this._applyGain();
+            slidersDirty = true;
+          }
+        }
+      }
+    }
+    if (!this._config.pin_speaker_volume && now > this._dragUntil.speaker) {
+      const entId = this._resolveVolumeEntity("speaker");
+      const st = entId ? this._hass.states[entId] : null;
+      if (st) {
+        const v = Number(st.state);
+        if (Number.isFinite(v)) {
+          const clamped = clampVolume(v, this._speakerVolume);
+          if (clamped !== this._speakerVolume) {
+            this._speakerVolume = clamped;
+            this._applySpeakerVolume();
+            slidersDirty = true;
+          }
+        }
+      }
+    }
+    if (slidersDirty) {
+      this._updateVolumeSlidersUi();
+    }
   }
 
   _updateStaticUi() {
@@ -711,7 +973,7 @@ class EzvizHp7IntercomCard extends HTMLElement {
           ? "flex"
           : "none";
     }
-    this._updateMicSliderUi();
+    this._updateVolumeSlidersUi();
     this._updateEntityStates();
   }
 
@@ -867,7 +1129,7 @@ class EzvizHp7IntercomCard extends HTMLElement {
           border-color: transparent;
           color: #fff;
         }
-        .mic-row {
+        .vol-row {
           display: flex;
           align-items: center;
           gap: 8px;
@@ -875,29 +1137,30 @@ class EzvizHp7IntercomCard extends HTMLElement {
           border-radius: 10px;
           background: rgba(127, 127, 127, 0.1);
         }
-        .mic-row .mic-lbl {
+        .vol-row .vol-lbl {
           display: inline-flex;
           align-items: center;
-          gap: 4px;
+          gap: 5px;
+          min-width: 72px;
           font-size: 12px;
-          opacity: 0.82;
+          opacity: 0.84;
           white-space: nowrap;
         }
-        .mic-row .mic-lbl svg {
+        .vol-row .vol-lbl svg {
           width: 16px;
           height: 16px;
         }
-        .mic-slider {
+        .vol-slider {
           flex: 1;
           accent-color: var(--primary-color, #03a9f4);
           cursor: pointer;
           margin: 0;
         }
-        .mic-slider:disabled {
+        .vol-slider:disabled {
           opacity: 0.55;
           cursor: not-allowed;
         }
-        .mic-val {
+        .vol-val {
           min-width: 38px;
           text-align: right;
           font-size: 12px;
@@ -1003,10 +1266,16 @@ class EzvizHp7IntercomCard extends HTMLElement {
               ${this._iconMicToggle()}
             </button>
           </div>
-          <div id="mic-row" class="mic-row">
-            <span class="mic-lbl">${this._iconMic()}Mic</span>
-            <input id="mic-slider" class="mic-slider" type="range" min="0" max="300" step="5" value="${this._micVolume}" aria-label="Microphone volume" />
-            <span id="mic-val" class="mic-val">${this._micVolume}%</span>
+          <div id="speaker-row" class="vol-row">
+            <span class="vol-lbl">${this._iconVolumeOn()}Doorbell</span>
+            <input id="speaker-slider" class="vol-slider" type="range" min="0" max="300" step="5" value="${this._speakerVolume}" aria-label="Doorbell volume" />
+            <span id="speaker-val" class="vol-val">${this._speakerVolume}%</span>
+            <button id="btn-speaker-pin" class="pin-btn" title="Pin doorbell volume">${this._iconPin()}</button>
+          </div>
+          <div id="mic-row" class="vol-row">
+            <span class="vol-lbl">${this._iconMic()}Mic</span>
+            <input id="mic-slider" class="vol-slider" type="range" min="0" max="300" step="5" value="${this._micVolume}" aria-label="Microphone volume" />
+            <span id="mic-val" class="vol-val">${this._micVolume}%</span>
             <button id="btn-mic-pin" class="pin-btn" title="Pin mic volume">${this._iconPin()}</button>
           </div>
           <div id="extras" class="extras" style="display:${hasDoor || hasGate || hasWdr ? "flex" : "none"}">
@@ -1051,9 +1320,23 @@ class EzvizHp7IntercomCard extends HTMLElement {
       else if (v?.webkitEnterFullscreen) v.webkitEnterFullscreen();
     });
 
+    const speakerSlider = this.shadowRoot.getElementById("speaker-slider");
+    speakerSlider.addEventListener("input", (e) => {
+      this._setSpeakerVolume(e.target.value, false);
+    });
+    speakerSlider.addEventListener("change", (e) => {
+      this._setSpeakerVolume(e.target.value, true);
+    });
+    this.shadowRoot.getElementById("btn-speaker-pin").addEventListener("click", () => {
+      this._toggleSpeakerPin();
+    });
+
     const micSlider = this.shadowRoot.getElementById("mic-slider");
     micSlider.addEventListener("input", (e) => {
-      this._setMicVolume(e.target.value);
+      this._setMicVolume(e.target.value, false);
+    });
+    micSlider.addEventListener("change", (e) => {
+      this._setMicVolume(e.target.value, true);
     });
     this.shadowRoot.getElementById("btn-mic-pin").addEventListener("click", () => {
       this._toggleMicPin();
@@ -1076,7 +1359,7 @@ class EzvizHp7IntercomCard extends HTMLElement {
       wdrBtn.addEventListener("click", () => this._handleWdrToggle());
     }
 
-    this._updateMicSliderUi();
+    this._updateVolumeSlidersUi();
     this._updateEntityStates();
   }
 
@@ -1132,6 +1415,9 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
       mic_volume: 100,
       pin_mic_volume: false,
       show_mic_slider: true,
+      speaker_volume: 100,
+      pin_speaker_volume: false,
+      show_speaker_slider: true,
       door_entity: "",
       gate_entity: "",
       wdr_entity: "",
@@ -1160,6 +1446,9 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
       mic_volume: 100,
       pin_mic_volume: false,
       show_mic_slider: true,
+      speaker_volume: 100,
+      pin_speaker_volume: false,
+      show_speaker_slider: true,
       door_entity: "",
       gate_entity: "",
       wdr_entity: "",
@@ -1187,12 +1476,21 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
     };
     setVal("ed-entity", this._config.entity || "");
     setVal("ed-title", this._config.title || "");
-    const mv = clampMicVolume(this._config.mic_volume, 100);
+
+    const sv = clampVolume(this._config.speaker_volume, 100);
+    setVal("ed-spk-vol", sv);
+    const spkLbl = sr.getElementById("ed-spk-vol-lbl");
+    if (spkLbl) spkLbl.textContent = `${sv}%`;
+    setChk("ed-pin-spk", this._config.pin_speaker_volume);
+    setChk("ed-show-spk", this._config.show_speaker_slider !== false);
+
+    const mv = clampVolume(this._config.mic_volume, 100);
     setVal("ed-mic-vol", mv);
     const lbl = sr.getElementById("ed-mic-vol-lbl");
     if (lbl) lbl.textContent = `${mv}%`;
     setChk("ed-pin-mic", this._config.pin_mic_volume);
     setChk("ed-show-mic", this._config.show_mic_slider !== false);
+
     setVal("ed-door", this._config.door_entity || "");
     setVal("ed-gate", this._config.gate_entity || "");
     setVal("ed-wdr", this._config.wdr_entity || "");
@@ -1200,7 +1498,8 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
 
   _render() {
     this._rendered = true;
-    const mv = clampMicVolume(this._config.mic_volume, 100);
+    const sv = clampVolume(this._config.speaker_volume, 100);
+    const mv = clampVolume(this._config.mic_volume, 100);
     this.shadowRoot.innerHTML = `
       <style>
         .form {
@@ -1210,6 +1509,19 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
           padding: 4px 0;
           color: var(--primary-text-color);
           font-family: var(--paper-font-body1_-_font-family, inherit);
+        }
+        .section {
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+          padding: 10px;
+          border-radius: 10px;
+          border: 1px solid var(--divider-color, rgba(127,127,127,0.25));
+        }
+        .section-title {
+          font-size: 13px;
+          font-weight: 600;
+          opacity: 0.95;
         }
         .field {
           display: flex;
@@ -1253,7 +1565,7 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
         }
         .hint {
           font-size: 12px;
-          opacity: 0.7;
+          opacity: 0.72;
         }
       </style>
       <div class="form">
@@ -1265,22 +1577,40 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
           <label for="ed-title">Card Title</label>
           <input id="ed-title" type="text" placeholder="Doorbell" />
         </div>
-        <div class="field">
-          <label for="ed-mic-vol">Microphone Volume Level (0–300%)</label>
+
+        <div class="section">
+          <div class="section-title">Doorbell Volume (Incoming Audio)</div>
+          <div class="slider-row">
+            <input id="ed-spk-vol" type="range" min="0" max="300" step="5" value="${sv}" />
+            <span id="ed-spk-vol-lbl" class="slider-val">${sv}%</span>
+          </div>
+          <label class="chk">
+            <input id="ed-pin-spk" type="checkbox" />
+            <span>Pin doorbell volume to this level on all clients (locks slider)</span>
+          </label>
+          <label class="chk">
+            <input id="ed-show-spk" type="checkbox" />
+            <span>Show doorbell volume slider on card</span>
+          </label>
+        </div>
+
+        <div class="section">
+          <div class="section-title">Microphone Volume (Outgoing Voice)</div>
           <div class="slider-row">
             <input id="ed-mic-vol" type="range" min="0" max="300" step="5" value="${mv}" />
             <span id="ed-mic-vol-lbl" class="slider-val">${mv}%</span>
           </div>
-          <span class="hint">100% = normal mic level; 150–250% boosts quiet microphones with a built-in soft limiter.</span>
+          <label class="chk">
+            <input id="ed-pin-mic" type="checkbox" />
+            <span>Pin mic volume to this level on all clients (locks slider)</span>
+          </label>
+          <label class="chk">
+            <input id="ed-show-mic" type="checkbox" />
+            <span>Show mic volume slider on card</span>
+          </label>
+          <span class="hint">When unpinned, moving either slider syncs across all devices via Home Assistant's Intercom Volume entities. Checking Pin locks the card's level on every device.</span>
         </div>
-        <label class="chk">
-          <input id="ed-pin-mic" type="checkbox" />
-          <span>Pin mic volume to this level (locks the on-card slider)</span>
-        </label>
-        <label class="chk">
-          <input id="ed-show-mic" type="checkbox" />
-          <span>Show mic volume slider on card</span>
-        </label>
+
         <div class="field">
           <label for="ed-door">Unlock Door Entity (optional)</label>
           <input id="ed-door" type="text" placeholder="button.kukhnia_domofon_unlock_door" />
@@ -1308,10 +1638,24 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
     bindText("ed-gate", "gate_entity");
     bindText("ed-wdr", "wdr_entity");
 
+    const spkEl = sr.getElementById("ed-spk-vol");
+    const spkLbl = sr.getElementById("ed-spk-vol-lbl");
+    spkEl.addEventListener("input", (e) => {
+      const v = clampVolume(e.target.value, 100);
+      spkLbl.textContent = `${v}%`;
+      this._emit({ speaker_volume: v });
+    });
+    sr.getElementById("ed-pin-spk").addEventListener("change", (e) => {
+      this._emit({ pin_speaker_volume: e.target.checked });
+    });
+    sr.getElementById("ed-show-spk").addEventListener("change", (e) => {
+      this._emit({ show_speaker_slider: e.target.checked });
+    });
+
     const volEl = sr.getElementById("ed-mic-vol");
     const volLbl = sr.getElementById("ed-mic-vol-lbl");
     volEl.addEventListener("input", (e) => {
-      const v = clampMicVolume(e.target.value, 100);
+      const v = clampVolume(e.target.value, 100);
       volLbl.textContent = `${v}%`;
       this._emit({ mic_volume: v });
     });
