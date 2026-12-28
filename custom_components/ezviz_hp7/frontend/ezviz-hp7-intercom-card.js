@@ -9,10 +9,10 @@
  *   type: custom:ezviz-hp7-intercom-card
  *   entity: camera.kukhnia_domofon_live
  *   title: Doorbell
- *   mic_volume: 100              # 0-200 (%), 100% = calibrated normal level
+ *   mic_volume: 100              # 0-200 (%), 100% = calibrated 0.25x gain
  *   pin_mic_volume: false        # true = pin to mic_volume & lock slider
  *   show_mic_slider: true        # false = hide mic slider on card
- *   speaker_volume: 100          # 0-200 (%), doorbell playback volume
+ *   speaker_volume: 100          # 0-300 (%), 100% = calibrated 2.0x boost
  *   pin_speaker_volume: false    # true = pin to speaker_volume & lock slider
  *   show_speaker_slider: true    # false = hide doorbell volume slider
  *   door_entity: button.kukhnia_domofon_unlock_door        # optional
@@ -20,16 +20,23 @@
  *   wdr_entity: switch.kukhnia_domofon_wide_dynamic_range  # optional
  */
 
-const CARD_VERSION = "0.19.5";
-// Calibrated so 100% on the Mic slider equals 0.25x linear gain (matching the
-// sweet spot for the HP7 doorbell speaker without wasting most of the slider).
+const CARD_VERSION = "0.19.6";
+// Calibrated gain references:
+// - Mic 100% = 0.25x linear gain (sweet spot for the HP7 doorbell speaker).
+// - Doorbell 100% = 2.0x linear gain (boosts quiet doorbell mic; up to 300% = 6.0x with limiter).
 const MIC_GAIN_REF = 0.25;
-const MAX_VOLUME_PCT = 200;
+const SPEAKER_GAIN_REF = 2.0;
+const MAX_MIC_PCT = 200;
+const MAX_SPEAKER_PCT = 300;
 
-function clampVolume(val, fallback = 100) {
+function maxPctFor(kind) {
+  return kind === "speaker" ? MAX_SPEAKER_PCT : MAX_MIC_PCT;
+}
+
+function clampVolume(val, fallback = 100, maxPct = MAX_MIC_PCT) {
   const n = Number(val);
   if (!Number.isFinite(n)) return fallback;
-  return Math.max(0, Math.min(MAX_VOLUME_PCT, Math.round(n)));
+  return Math.max(0, Math.min(maxPct, Math.round(n)));
 }
 
 class EzvizHp7IntercomCard extends HTMLElement {
@@ -112,9 +119,10 @@ class EzvizHp7IntercomCard extends HTMLElement {
     const volField = kind === "mic" ? "_micVolume" : "_speakerVolume";
     const lockField = kind === "mic" ? "_micLocked" : "_speakerLocked";
 
+    const maxPct = maxPctFor(kind);
     const rawCfg = this._config[cfgKey];
     const hasConfigured = rawCfg !== undefined && rawCfg !== null && rawCfg !== "";
-    const configured = clampVolume(rawCfg, 100);
+    const configured = clampVolume(rawCfg, 100, maxPct);
     const pinned = Boolean(this._config[pinKey]);
     this[lockField] = pinned;
 
@@ -128,7 +136,7 @@ class EzvizHp7IntercomCard extends HTMLElement {
     if (entId && this._hass?.states?.[entId]) {
       const n = Number(this._hass.states[entId].state);
       if (Number.isFinite(n)) {
-        this[volField] = clampVolume(n, configured);
+        this[volField] = clampVolume(n, configured, maxPct);
         try {
           const raw = localStorage.getItem(this._storageKey(kind));
           if (raw) this[lockField] = Boolean(JSON.parse(raw)?.locked);
@@ -143,7 +151,7 @@ class EzvizHp7IntercomCard extends HTMLElement {
         if (raw) {
           const parsed = JSON.parse(raw);
           if (parsed && parsed.base === configured && Number.isFinite(parsed.vol)) {
-            this[volField] = clampVolume(parsed.vol, configured);
+            this[volField] = clampVolume(parsed.vol, configured, maxPct);
             this[lockField] = Boolean(parsed.locked);
             return;
           }
@@ -158,7 +166,7 @@ class EzvizHp7IntercomCard extends HTMLElement {
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && Number.isFinite(parsed.vol)) {
-          this[volField] = clampVolume(parsed.vol, 100);
+          this[volField] = clampVolume(parsed.vol, 100, maxPct);
           this[lockField] = Boolean(parsed.locked);
           return;
         }
@@ -173,7 +181,7 @@ class EzvizHp7IntercomCard extends HTMLElement {
     const vol = kind === "mic" ? this._micVolume : this._speakerVolume;
     const locked = kind === "mic" ? this._micLocked : this._speakerLocked;
     try {
-      const base = clampVolume(this._config[`${kind}_volume`], 100);
+      const base = clampVolume(this._config[`${kind}_volume`], 100, maxPctFor(kind));
       localStorage.setItem(
         this._storageKey(kind),
         JSON.stringify({ vol, locked, base })
@@ -677,9 +685,9 @@ class EzvizHp7IntercomCard extends HTMLElement {
       return;
     }
 
-    if (eff <= 100) {
-      // Native <video> volume for 0-100%: zero extra latency and avoids Chrome
-      // WebRTC-WebAudio silence quirks.
+    const linearGain = (eff / 100) * SPEAKER_GAIN_REF;
+    if (linearGain <= 1.0) {
+      // Native <video> volume up to 1.0x linear gain (0-50% on calibrated scale)
       if (this._playbackGain && this._playbackCtx) {
         try {
           this._playbackGain.gain.setTargetAtTime(0, this._playbackCtx.currentTime, 0.015);
@@ -688,16 +696,17 @@ class EzvizHp7IntercomCard extends HTMLElement {
         }
       }
       try {
-        videoEl.volume = eff / 100;
+        videoEl.volume = linearGain;
       } catch (_e) {}
       videoEl.muted = false;
       videoEl.play().catch(() => {});
       return;
     }
 
-    // Boost (>100%): route remote WebRTC audio track through Web Audio GainNode
-    // + soft limiter while keeping <video> muted (satisfies Chrome's remote
-    // MediaStream decoding requirement without double playback).
+    // Boost (>1.0x linear gain, i.e. 55-300% on calibrated scale = 1.1x-6.0x):
+    // route remote WebRTC audio track through Web Audio GainNode + soft limiter
+    // while keeping <video> muted (satisfies Chrome's remote MediaStream decoding
+    // requirement without double playback).
     const stream = videoEl.srcObject;
     const audioTrack = stream?.getAudioTracks?.()?.[0] || null;
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -716,13 +725,13 @@ class EzvizHp7IntercomCard extends HTMLElement {
         const ctx = new AudioCtx();
         const src = ctx.createMediaStreamSource(new MediaStream([audioTrack]));
         const gain = ctx.createGain();
-        gain.gain.value = eff / 100;
+        gain.gain.value = linearGain;
         const limiter = ctx.createDynamicsCompressor();
-        limiter.threshold.value = -6;
-        limiter.knee.value = 12;
-        limiter.ratio.value = 12;
+        limiter.threshold.value = -8;
+        limiter.knee.value = 14;
+        limiter.ratio.value = 10;
         limiter.attack.value = 0.003;
-        limiter.release.value = 0.1;
+        limiter.release.value = 0.12;
         src.connect(gain);
         gain.connect(limiter);
         limiter.connect(ctx.destination);
@@ -736,12 +745,12 @@ class EzvizHp7IntercomCard extends HTMLElement {
       }
       try {
         this._playbackGain.gain.setTargetAtTime(
-          eff / 100,
+          linearGain,
           this._playbackCtx.currentTime,
           0.015
         );
       } catch (_e) {
-        this._playbackGain.gain.value = eff / 100;
+        this._playbackGain.gain.value = linearGain;
       }
       videoEl.muted = true;
       videoEl.play().catch(() => {});
@@ -773,7 +782,7 @@ class EzvizHp7IntercomCard extends HTMLElement {
   _setMicVolume(value, immediate = false) {
     if (this._micLocked) return;
     this._dragUntil.mic = Date.now() + 1500;
-    this._micVolume = clampVolume(value, 100);
+    this._micVolume = clampVolume(value, 100, MAX_MIC_PCT);
     this._applyGain();
     this._saveVolumeState("mic", true, immediate);
     this._updateVolumeSlidersUi();
@@ -789,7 +798,7 @@ class EzvizHp7IntercomCard extends HTMLElement {
   _setSpeakerVolume(value, immediate = false) {
     if (this._speakerLocked) return;
     this._dragUntil.speaker = Date.now() + 1500;
-    this._speakerVolume = clampVolume(value, 100);
+    this._speakerVolume = clampVolume(value, 100, MAX_SPEAKER_PCT);
     if (this._speakerVolume > 0 && this._muted) {
       this._muted = false;
       const btn = this.shadowRoot?.getElementById("btn-mute");
@@ -891,7 +900,7 @@ class EzvizHp7IntercomCard extends HTMLElement {
       if (slider) {
         slider.value = String(vol);
         slider.disabled = locked;
-        const pct = Math.max(0, Math.min(100, (vol / MAX_VOLUME_PCT) * 100));
+        const pct = Math.max(0, Math.min(100, (vol / maxPctFor(kind)) * 100));
         slider.style.setProperty("--vol-pct", `${pct}%`);
       }
       if (valEl) {
@@ -949,7 +958,7 @@ class EzvizHp7IntercomCard extends HTMLElement {
       if (st) {
         const v = Number(st.state);
         if (Number.isFinite(v)) {
-          const clamped = clampVolume(v, this._micVolume);
+          const clamped = clampVolume(v, this._micVolume, MAX_MIC_PCT);
           if (clamped !== this._micVolume) {
             this._micVolume = clamped;
             this._applyGain();
@@ -964,7 +973,7 @@ class EzvizHp7IntercomCard extends HTMLElement {
       if (st) {
         const v = Number(st.state);
         if (Number.isFinite(v)) {
-          const clamped = clampVolume(v, this._speakerVolume);
+          const clamped = clampVolume(v, this._speakerVolume, MAX_SPEAKER_PCT);
           if (clamped !== this._speakerVolume) {
             this._speakerVolume = clamped;
             this._applySpeakerVolume();
@@ -1337,15 +1346,15 @@ class EzvizHp7IntercomCard extends HTMLElement {
           </div>
           <div id="speaker-row" class="vol-row">
             <span class="vol-lbl">${this._iconVolumeOn()}Doorbell</span>
-            <input id="speaker-slider" class="vol-slider" type="range" min="0" max="${MAX_VOLUME_PCT}" step="5" value="${this._speakerVolume}" aria-label="Doorbell volume" />
+            <input id="speaker-slider" class="vol-slider" type="range" min="0" max="${MAX_SPEAKER_PCT}" step="5" value="${this._speakerVolume}" aria-label="Doorbell volume" />
             <span id="speaker-val" class="vol-val">${this._speakerVolume}%</span>
-            <button id="btn-speaker-pin" class="pin-btn" title="Pin doorbell volume">${this._iconPin()}</button>
+            <button id="btn-speaker-pin" class="pin-btn" title="Pin doorbell volume">${this._iconPinOutline()}</button>
           </div>
           <div id="mic-row" class="vol-row">
             <span class="vol-lbl">${this._iconMic()}Mic</span>
-            <input id="mic-slider" class="vol-slider" type="range" min="0" max="${MAX_VOLUME_PCT}" step="5" value="${this._micVolume}" aria-label="Microphone volume" />
+            <input id="mic-slider" class="vol-slider" type="range" min="0" max="${MAX_MIC_PCT}" step="5" value="${this._micVolume}" aria-label="Microphone volume" />
             <span id="mic-val" class="vol-val">${this._micVolume}%</span>
-            <button id="btn-mic-pin" class="pin-btn" title="Pin mic volume">${this._iconPin()}</button>
+            <button id="btn-mic-pin" class="pin-btn" title="Pin mic volume">${this._iconPinOutline()}</button>
           </div>
           <div id="extras" class="extras" style="display:${hasDoor || hasGate || hasWdr ? "flex" : "none"}">
             ${hasDoor ? `<button id="btn-door" class="action-btn">${this._iconLock()}<span class="lbl">Unlock Door</span></button>` : ""}
@@ -1555,14 +1564,14 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
     setVal("ed-entity", this._config.entity || "");
     setVal("ed-title", this._config.title || "");
 
-    const sv = clampVolume(this._config.speaker_volume, 100);
+    const sv = clampVolume(this._config.speaker_volume, 100, MAX_SPEAKER_PCT);
     setVal("ed-spk-vol", sv);
     const spkLbl = sr.getElementById("ed-spk-vol-lbl");
     if (spkLbl) spkLbl.textContent = `${sv}%`;
     setChk("ed-pin-spk", this._config.pin_speaker_volume);
     setChk("ed-show-spk", this._config.show_speaker_slider !== false);
 
-    const mv = clampVolume(this._config.mic_volume, 100);
+    const mv = clampVolume(this._config.mic_volume, 100, MAX_MIC_PCT);
     setVal("ed-mic-vol", mv);
     const lbl = sr.getElementById("ed-mic-vol-lbl");
     if (lbl) lbl.textContent = `${mv}%`;
@@ -1576,8 +1585,8 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
 
   _render() {
     this._rendered = true;
-    const sv = clampVolume(this._config.speaker_volume, 100);
-    const mv = clampVolume(this._config.mic_volume, 100);
+    const sv = clampVolume(this._config.speaker_volume, 100, MAX_SPEAKER_PCT);
+    const mv = clampVolume(this._config.mic_volume, 100, MAX_MIC_PCT);
     this.shadowRoot.innerHTML = `
       <style>
         .form {
@@ -1657,9 +1666,9 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
         </div>
 
         <div class="section">
-          <div class="section-title">Doorbell Volume (Incoming Audio, 0–200%)</div>
+          <div class="section-title">Doorbell Volume (Incoming Audio, 0–300%)</div>
           <div class="slider-row">
-            <input id="ed-spk-vol" type="range" min="0" max="${MAX_VOLUME_PCT}" step="5" value="${sv}" />
+            <input id="ed-spk-vol" type="range" min="0" max="${MAX_SPEAKER_PCT}" step="5" value="${sv}" />
             <span id="ed-spk-vol-lbl" class="slider-val">${sv}%</span>
           </div>
           <label class="chk">
@@ -1675,7 +1684,7 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
         <div class="section">
           <div class="section-title">Microphone Volume (Outgoing Voice, 0–200%)</div>
           <div class="slider-row">
-            <input id="ed-mic-vol" type="range" min="0" max="${MAX_VOLUME_PCT}" step="5" value="${mv}" />
+            <input id="ed-mic-vol" type="range" min="0" max="${MAX_MIC_PCT}" step="5" value="${mv}" />
             <span id="ed-mic-vol-lbl" class="slider-val">${mv}%</span>
           </div>
           <label class="chk">
@@ -1719,7 +1728,7 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
     const spkEl = sr.getElementById("ed-spk-vol");
     const spkLbl = sr.getElementById("ed-spk-vol-lbl");
     spkEl.addEventListener("input", (e) => {
-      const v = clampVolume(e.target.value, 100);
+      const v = clampVolume(e.target.value, 100, MAX_SPEAKER_PCT);
       spkLbl.textContent = `${v}%`;
       this._emit({ speaker_volume: v });
     });
@@ -1733,7 +1742,7 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
     const volEl = sr.getElementById("ed-mic-vol");
     const volLbl = sr.getElementById("ed-mic-vol-lbl");
     volEl.addEventListener("input", (e) => {
-      const v = clampVolume(e.target.value, 100);
+      const v = clampVolume(e.target.value, 100, MAX_MIC_PCT);
       volLbl.textContent = `${v}%`;
       this._emit({ mic_volume: v });
     });
