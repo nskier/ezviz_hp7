@@ -26,6 +26,7 @@ class EzvizHp7IntercomCard extends HTMLElement {
     this._unsubOffer = null;
     this._sessionId = null;
     this._pendingCandidates = [];
+    this._pendingRemoteCandidates = [];
     this._remoteDescSet = false;
 
     this._micStream = null;
@@ -122,6 +123,7 @@ class EzvizHp7IntercomCard extends HTMLElement {
     this._pc = pc;
     this._sessionId = null;
     this._pendingCandidates = [];
+    this._pendingRemoteCandidates = [];
     this._remoteDescSet = false;
     this._audioSender = null;
     this._hasSendRecv = Boolean(withMic && this._micTrack);
@@ -172,16 +174,18 @@ class EzvizHp7IntercomCard extends HTMLElement {
     // Video: receive only
     pc.addTransceiver("video", { direction: "recvonly" });
 
-    // Audio: sendrecv when mic has been granted, otherwise recvonly
+    // Audio (doorbell -> browser): receive only
+    pc.addTransceiver("audio", { direction: "recvonly" });
+
+    // Backchannel audio (browser mic -> doorbell): separate sendonly transceiver,
+    // which go2rtc pairs cleanly with our RTSP ONVIF backchannel track.
     if (this._hasSendRecv && this._micTrack) {
-      const tx = pc.addTransceiver(this._micTrack, { direction: "sendrecv" });
+      const tx = pc.addTransceiver(this._micTrack, { direction: "sendonly" });
       this._audioSender = tx.sender;
       if (!this._talking) {
         // Keep backchannel silent until the user presses Talk
         this._audioSender.replaceTrack(null).catch(() => {});
       }
-    } else {
-      pc.addTransceiver("audio", { direction: "recvonly" });
     }
 
     try {
@@ -215,21 +219,36 @@ class EzvizHp7IntercomCard extends HTMLElement {
       try {
         await pc.setRemoteDescription({ type: "answer", sdp: msg.answer });
         this._remoteDescSet = true;
+        const queuedRemote = this._pendingRemoteCandidates.splice(0);
+        for (const rc of queuedRemote) {
+          await this._addRemoteCandidate(pc, rc);
+        }
       } catch (err) {
         this._setState("error", "SDP answer error");
         this._scheduleReconnect();
       }
     } else if (msg.type === "candidate" && msg.candidate) {
-      try {
-        if (msg.candidate.candidate) {
-          await pc.addIceCandidate(msg.candidate);
-        }
-      } catch (_err) {
-        // Ignore late/stale candidates
+      if (this._remoteDescSet) {
+        await this._addRemoteCandidate(pc, msg.candidate);
+      } else {
+        this._pendingRemoteCandidates.push(msg.candidate);
       }
     } else if (msg.type === "error") {
       this._setState("error", msg.message || "Stream error");
       this._scheduleReconnect();
+    }
+  }
+
+  async _addRemoteCandidate(pc, cand) {
+    if (!cand || !cand.candidate) return;
+    const normalized =
+      cand.sdpMid == null && cand.sdpMLineIndex == null
+        ? { ...cand, sdpMLineIndex: 0 }
+        : cand;
+    try {
+      await pc.addIceCandidate(normalized);
+    } catch (_err) {
+      // Ignore late/stale candidates
     }
   }
 
@@ -284,6 +303,7 @@ class EzvizHp7IntercomCard extends HTMLElement {
     }
     this._sessionId = null;
     this._pendingCandidates = [];
+    this._pendingRemoteCandidates = [];
     this._audioSender = null;
 
     if (releaseMic) {
