@@ -359,12 +359,12 @@ class EzvizHp7ImageParamNumber(CoordinatorEntity, NumberEntity):
 
 
 class EzvizHp7StoredVolumeNumber(RestoreNumber):
-    """HA-persisted intercom audio level (0-300%) shared across all clients."""
+    """HA-persisted intercom audio level (0-200%) shared across all clients."""
 
     _attr_has_entity_name = True
     _attr_entity_category = EntityCategory.CONFIG
     _attr_native_min_value = 0.0
-    _attr_native_max_value = 300.0
+    _attr_native_max_value = 200.0
     _attr_native_step = 5.0
     _attr_native_unit_of_measurement = "%"
     _attr_mode = NumberMode.SLIDER
@@ -397,9 +397,9 @@ class EzvizHp7StoredVolumeNumber(RestoreNumber):
         last = await self.async_get_last_number_data()
         if last is not None and last.native_value is not None:
             self._attr_native_value = float(
-                max(0, min(300, round(float(last.native_value))))
+                max(0, min(200, round(float(last.native_value))))
             )
 
     async def async_set_native_value(self, value: float) -> None:
-        self._attr_native_value = float(max(0, min(300, round(float(value)))))
+        self._attr_native_value = float(max(0, min(200, round(float(value)))))
         self.async_write_ha_state()

@@ -48,6 +48,12 @@ _PT_BC_OPUS = 99
 _PT_BC_PCMU = 0
 _PT_BC_PCMA = 8
 
+_TRACK_PT: dict[int, int] = {
+    0: _PT_H264,
+    1: _PT_OPUS,
+    2: _PT_AAC,
+}
+
 _RTSP_IDLE_TIMEOUT = 12.0
 _READY_TIMEOUT = 15.0
 _FFMPEG_KILL_TIMEOUT = 2.0
@@ -143,17 +149,6 @@ def _is_h264_keyframe_start_rtp(pkt: bytes) -> bool:
     return False
 
 
-class _UdpRtpReceiver(asyncio.DatagramProtocol):
-    """Receives RTP datagrams from our local FFmpeg and fans them out."""
-
-    def __init__(self, track_id: int, server: "Hp7RtspServer") -> None:
-        self._track_id = track_id
-        self._server = server
-
-    def datagram_received(self, data: bytes, addr: Any) -> None:
-        self._server._on_rtp_packet(self._track_id, data)
-
-
 @dataclass(eq=False)
 class _RtspClient:
     writer: asyncio.StreamWriter
@@ -162,12 +157,18 @@ class _RtspClient:
     send_tracks: dict[int, int] = field(default_factory=dict)
     # interleaved RTP channel number for incoming ONVIF backchannel audio
     backchannel_channel: int | None = None
+    # True when this TCP connection is our local FFmpeg ANNOUNCE/RECORD ingest
+    is_ingest: bool = False
+    # interleaved RTP channel -> track_id (0=H264, 1=Opus, 2=AAC) for ingest
+    ingest_channels: dict[int, int] = field(default_factory=dict)
+    # control path / streamid -> track_id parsed from ANNOUNCE SDP
+    ingest_control_map: dict[str, int] = field(default_factory=dict)
     playing: bool = False
     video_synced: bool = False
     used_backchannel: bool = False
     # Queue of pre-framed RTSP interleaved bytes ($ + ch + len + rtp)
     out_q: asyncio.Queue[bytes | None] = field(
-        default_factory=lambda: asyncio.Queue(maxsize=256)
+        default_factory=lambda: asyncio.Queue(maxsize=512)
     )
     write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     writer_task: asyncio.Task[None] | None = None
@@ -282,22 +283,6 @@ class Hp7RtspServer:
             if self._talk_bridge is not None:
                 self._talk_bridge.prewarm_metadata_async()
 
-            loop = asyncio.get_running_loop()
-            v_port = _free_udp_port()
-            opus_port = _free_udp_port()
-            aac_port = _free_udp_port()
-
-            for track_id, udp_port in (
-                (0, v_port),
-                (1, opus_port),
-                (2, aac_port),
-            ):
-                transport, _ = await loop.create_datagram_endpoint(
-                    lambda tid=track_id: _UdpRtpReceiver(tid, self),
-                    local_addr=("127.0.0.1", udp_port),
-                )
-                self._udp_transports.append(transport)
-
             self._sps = None
             self._pps = None
             self._sps_rtp = None
@@ -367,61 +352,52 @@ class Hp7RtspServer:
                 ]
             else:
                 cmd += ["-c:v", "copy"]
-            cmd += [
-                "-an",
-                "-payload_type",
-                str(_PT_H264),
-                "-f",
-                "rtp",
-                f"rtp://127.0.0.1:{v_port}?pkt_size=1200",
-            ]
 
-            # Output 1: Opus 48 kHz RTP (native WebRTC audio, zero transcode in go2rtc)
+            # Track 1: Opus 48 kHz (native WebRTC audio, zero transcode in go2rtc)
             cmd += [
                 "-map",
                 "0:a:0?",
-                "-vn",
-                "-c:a",
+                "-c:a:0",
                 "libopus",
-                "-ar",
+                "-ar:a:0",
                 "48000",
-                "-ac",
+                "-ac:a:0",
                 "1",
-                "-b:a",
+                "-b:a:0",
                 "32k",
-                "-application",
+                "-application:a:0",
                 "lowdelay",
-                "-frame_duration",
+                "-frame_duration:a:0",
                 "20",
-                "-payload_type",
-                str(_PT_OPUS),
-                "-f",
-                "rtp",
-                f"rtp://127.0.0.1:{opus_port}?pkt_size=1200",
             ]
 
-            # Output 2: AAC-LC 16 kHz RTP (native HLS / MSE / recording audio)
+            # Track 2: AAC-LC 16 kHz (native HLS / MSE / recording audio)
             cmd += [
                 "-map",
                 "0:a:0?",
-                "-vn",
-                "-c:a",
+                "-c:a:1",
                 "aac",
-                "-ar",
+                "-ar:a:1",
                 "16000",
-                "-ac",
+                "-ac:a:1",
                 "1",
-                "-b:a",
+                "-b:a:1",
                 "32k",
-                "-payload_type",
-                str(_PT_AAC),
+            ]
+
+            # Publish all tracks over a single lossless RTSP-over-TCP loopback
+            # connection so big 2K H.264 IDR bursts never drop packets on
+            # small Linux UDP rmem buffers.
+            cmd += [
+                "-rtsp_transport",
+                "tcp",
                 "-f",
-                "rtp",
-                f"rtp://127.0.0.1:{aac_port}?pkt_size=1200",
+                "rtsp",
+                f"rtsp://127.0.0.1:{self._port}/ingest",
             ]
 
             _LOGGER.info(
-                "Hp7RtspServer: starting shared RTP producer (transcode=%s, detected=%s)",
+                "Hp7RtspServer: starting shared TCP-RTSP producer (transcode=%s, detected=%s)",
                 need_h264_transcode,
                 detected,
             )
@@ -670,12 +646,21 @@ class Hp7RtspServer:
             while True:
                 first = await reader.readexactly(1)
                 if first == b"$":
-                    # Interleaved binary RTP/RTCP frame from client
+                    # Interleaved binary RTP/RTCP frame from client or FFmpeg ingest
                     hdr_rest = await reader.readexactly(3)
                     ch = hdr_rest[0]
                     length = struct.unpack("!H", hdr_rest[1:3])[0]
                     payload = await reader.readexactly(length) if length else b""
-                    if (
+                    if client.is_ingest:
+                        track_id = client.ingest_channels.get(ch)
+                        if track_id is not None and len(payload) >= 12:
+                            target_pt = _TRACK_PT.get(track_id)
+                            if target_pt is not None and (payload[1] & 0x7F) != target_pt:
+                                b = bytearray(payload)
+                                b[1] = (b[1] & 0x80) | target_pt
+                                payload = bytes(b)
+                            self._on_rtp_packet(track_id, payload)
+                    elif (
                         client.backchannel_channel is not None
                         and ch == client.backchannel_channel
                     ):
@@ -705,8 +690,7 @@ class Hp7RtspServer:
                         headers[k.strip().lower()] = v.strip()
 
                 clen = int(headers.get("content-length") or 0)
-                if clen > 0:
-                    await reader.readexactly(clen)
+                body = await reader.readexactly(clen) if clen > 0 else b""
 
                 cseq = headers.get("cseq", "1")
 
@@ -714,7 +698,28 @@ class Hp7RtspServer:
                     resp = (
                         "RTSP/1.0 200 OK\r\n"
                         f"CSeq: {cseq}\r\n"
-                        "Public: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER\r\n"
+                        "Public: OPTIONS, DESCRIBE, ANNOUNCE, SETUP, PLAY, RECORD, TEARDOWN, GET_PARAMETER\r\n"
+                        "\r\n"
+                    )
+                    await self._send_raw(client, resp.encode("ascii"))
+
+                elif method == "ANNOUNCE":
+                    client.is_ingest = True
+                    self._clients.discard(client)
+                    self._parse_announce_sdp(client, body.decode("ascii", errors="replace"))
+                    resp = (
+                        "RTSP/1.0 200 OK\r\n"
+                        f"CSeq: {cseq}\r\n"
+                        f"Session: {client.session_id};timeout=60\r\n"
+                        "\r\n"
+                    )
+                    await self._send_raw(client, resp.encode("ascii"))
+
+                elif method == "RECORD":
+                    resp = (
+                        "RTSP/1.0 200 OK\r\n"
+                        f"CSeq: {cseq}\r\n"
+                        f"Session: {client.session_id}\r\n"
                         "\r\n"
                     )
                     await self._send_raw(client, resp.encode("ascii"))
@@ -765,8 +770,6 @@ class Hp7RtspServer:
                     await self._send_raw(client, resp)
 
                 elif method == "SETUP":
-                    m_tid = re.search(r"trackID=(\d+)", uri)
-                    track_id = int(m_tid.group(1)) if m_tid else 0
                     transport = headers.get("transport", "")
                     m_il = re.search(r"interleaved=(\d+)(?:-(\d+))?", transport)
                     if m_il:
@@ -776,23 +779,44 @@ class Hp7RtspServer:
                         c1, c2 = next_ch, next_ch + 1
                         next_ch += 2
 
-                    if track_id == 3:
-                        client.backchannel_channel = c1
-                        _LOGGER.info(
-                            "Hp7RtspServer: client set up ONVIF backchannel on ch=%d",
-                            c1,
+                    if client.is_ingest or "mode=record" in transport.lower():
+                        client.is_ingest = True
+                        self._clients.discard(client)
+                        ctrl = uri.rstrip("/").rsplit("/", 1)[-1]
+                        track_id = client.ingest_control_map.get(ctrl)
+                        if track_id is None:
+                            m_sid = re.search(r"(?:streamid|trackID)=(\d+)", uri)
+                            track_id = int(m_sid.group(1)) if m_sid else len(client.ingest_channels)
+                        client.ingest_channels[c1] = track_id
+                        resp = (
+                            "RTSP/1.0 200 OK\r\n"
+                            f"CSeq: {cseq}\r\n"
+                            f"Session: {client.session_id};timeout=60\r\n"
+                            f"Transport: RTP/AVP/TCP;unicast;interleaved={c1}-{c2};mode=record\r\n"
+                            "\r\n"
                         )
+                        await self._send_raw(client, resp.encode("ascii"))
                     else:
-                        client.send_tracks[track_id] = c1
+                        m_tid = re.search(r"trackID=(\d+)", uri)
+                        track_id = int(m_tid.group(1)) if m_tid else 0
 
-                    resp = (
-                        "RTSP/1.0 200 OK\r\n"
-                        f"CSeq: {cseq}\r\n"
-                        f"Session: {client.session_id};timeout=60\r\n"
-                        f"Transport: RTP/AVP/TCP;unicast;interleaved={c1}-{c2}\r\n"
-                        "\r\n"
-                    )
-                    await self._send_raw(client, resp.encode("ascii"))
+                        if track_id == 3:
+                            client.backchannel_channel = c1
+                            _LOGGER.info(
+                                "Hp7RtspServer: client set up ONVIF backchannel on ch=%d",
+                                c1,
+                            )
+                        else:
+                            client.send_tracks[track_id] = c1
+
+                        resp = (
+                            "RTSP/1.0 200 OK\r\n"
+                            f"CSeq: {cseq}\r\n"
+                            f"Session: {client.session_id};timeout=60\r\n"
+                            f"Transport: RTP/AVP/TCP;unicast;interleaved={c1}-{c2}\r\n"
+                            "\r\n"
+                        )
+                        await self._send_raw(client, resp.encode("ascii"))
 
                 elif method == "PLAY":
                     await self._ensure_pipeline()
@@ -861,4 +885,35 @@ class Hp7RtspServer:
             with suppress(Exception):
                 writer.close()
                 await writer.wait_closed()
-            self._schedule_idle_stop()
+            if not client.is_ingest:
+                self._schedule_idle_stop()
+
+    def _parse_announce_sdp(self, client: _RtspClient, sdp: str) -> None:
+        """Map FFmpeg ANNOUNCE media sections to track IDs (0=H264, 1=Opus, 2=AAC)."""
+        cur_media = ""
+        cur_codec = ""
+        for raw_line in sdp.splitlines():
+            line = raw_line.strip()
+            if line.startswith("m="):
+                cur_media = line[2:].split(" ", 1)[0].lower()
+                cur_codec = ""
+            elif line.startswith("a=rtpmap:"):
+                cur_codec = line.lower()
+            elif line.startswith("a=fmtp:") and "sprop-parameter-sets=" in line:
+                m = re.search(r"sprop-parameter-sets=([^;\s]+)", line)
+                if m:
+                    parts = m.group(1).split(",")
+                    if len(parts) >= 2:
+                        with suppress(Exception):
+                            self._sps = base64.b64decode(parts[0])
+                            self._pps = base64.b64decode(parts[1])
+                            self._ready_evt.set()
+            elif line.startswith("a=control:") and cur_media:
+                ctrl = line[len("a=control:"):].strip().rstrip("/").rsplit("/", 1)[-1]
+                if cur_media == "video":
+                    client.ingest_control_map[ctrl] = 0
+                elif cur_media == "audio":
+                    if "opus" in cur_codec:
+                        client.ingest_control_map[ctrl] = 1
+                    else:
+                        client.ingest_control_map[ctrl] = 2

@@ -9,10 +9,10 @@
  *   type: custom:ezviz-hp7-intercom-card
  *   entity: camera.kukhnia_domofon_live
  *   title: Doorbell
- *   mic_volume: 25               # 0-300 (%), default 100
+ *   mic_volume: 100              # 0-200 (%), 100% = calibrated normal level
  *   pin_mic_volume: false        # true = pin to mic_volume & lock slider
  *   show_mic_slider: true        # false = hide mic slider on card
- *   speaker_volume: 100          # 0-300 (%), doorbell playback volume
+ *   speaker_volume: 100          # 0-200 (%), doorbell playback volume
  *   pin_speaker_volume: false    # true = pin to speaker_volume & lock slider
  *   show_speaker_slider: true    # false = hide doorbell volume slider
  *   door_entity: button.kukhnia_domofon_unlock_door        # optional
@@ -20,12 +20,16 @@
  *   wdr_entity: switch.kukhnia_domofon_wide_dynamic_range  # optional
  */
 
-const CARD_VERSION = "0.19.3";
+const CARD_VERSION = "0.19.4";
+// Calibrated so 100% on the Mic slider equals 0.25x linear gain (matching the
+// sweet spot for the HP7 doorbell speaker without wasting most of the slider).
+const MIC_GAIN_REF = 0.25;
+const MAX_VOLUME_PCT = 200;
 
 function clampVolume(val, fallback = 100) {
   const n = Number(val);
   if (!Number.isFinite(n)) return fallback;
-  return Math.max(0, Math.min(300, Math.round(n)));
+  return Math.max(0, Math.min(MAX_VOLUME_PCT, Math.round(n)));
 }
 
 class EzvizHp7IntercomCard extends HTMLElement {
@@ -510,16 +514,21 @@ class EzvizHp7IntercomCard extends HTMLElement {
   // Microphone / GainNode / Push-to-Talk Controls
   // ---------------------------------------------------------------------------
 
+  _micLinearGain() {
+    return (this._micVolume / 100) * MIC_GAIN_REF;
+  }
+
   _applyGain() {
     if (this._gainNode && this._audioCtx) {
+      const target = this._micLinearGain();
       try {
         this._gainNode.gain.setTargetAtTime(
-          this._micVolume / 100,
+          target,
           this._audioCtx.currentTime,
           0.015
         );
       } catch (_e) {
-        this._gainNode.gain.value = this._micVolume / 100;
+        this._gainNode.gain.value = target;
       }
     }
   }
@@ -560,7 +569,7 @@ class EzvizHp7IntercomCard extends HTMLElement {
           }
           const src = ctx.createMediaStreamSource(this._micStream);
           const gain = ctx.createGain();
-          gain.gain.value = this._micVolume / 100;
+          gain.gain.value = this._micLinearGain();
           const limiter = ctx.createDynamicsCompressor();
           limiter.threshold.value = -6;
           limiter.knee.value = 12;
@@ -880,6 +889,8 @@ class EzvizHp7IntercomCard extends HTMLElement {
       if (slider) {
         slider.value = String(vol);
         slider.disabled = locked;
+        const pct = Math.max(0, Math.min(100, (vol / MAX_VOLUME_PCT) * 100));
+        slider.style.setProperty("--vol-pct", `${pct}%`);
       }
       if (valEl) {
         valEl.textContent = `${vol}%`;
@@ -985,12 +996,16 @@ class EzvizHp7IntercomCard extends HTMLElement {
 
     this.shadowRoot.innerHTML = `
       <style>
-        :host { display: block; }
+        :host {
+          display: block;
+          font-family: var(--md-ref-typeface-plain, var(--paper-font-body1_-_font-family, inherit));
+        }
         ha-card {
           overflow: hidden;
-          border-radius: var(--ha-card-border-radius, 12px);
-          background: var(--ha-card-background, var(--card-background-color, #1c1c1e));
-          color: var(--primary-text-color, #fff);
+          border-radius: var(--ha-card-border-radius, var(--md-sys-shape-corner-extra-large, 24px));
+          background: var(--ha-card-background, var(--md-sys-color-surface-container-low, var(--card-background-color, #1a1b21)));
+          color: var(--md-sys-color-on-surface, var(--primary-text-color, #e3e1e9));
+          font-family: inherit;
         }
         .viewport {
           position: relative;
@@ -1008,9 +1023,9 @@ class EzvizHp7IntercomCard extends HTMLElement {
         }
         .overlay-top {
           position: absolute;
-          top: 10px;
-          left: 10px;
-          right: 10px;
+          top: 12px;
+          left: 12px;
+          right: 12px;
           display: flex;
           align-items: center;
           justify-content: space-between;
@@ -1019,13 +1034,14 @@ class EzvizHp7IntercomCard extends HTMLElement {
         }
         .title {
           font-size: 13px;
-          font-weight: 600;
-          padding: 4px 10px;
-          border-radius: 999px;
-          background: rgba(0, 0, 0, 0.55);
-          backdrop-filter: blur(8px);
-          color: #fff;
-          max-width: 55%;
+          font-weight: 500;
+          letter-spacing: 0.1px;
+          padding: 5px 12px;
+          border-radius: var(--md-sys-shape-corner-full, 9999px);
+          background: rgba(18, 19, 24, 0.62);
+          backdrop-filter: blur(10px);
+          color: #f3f2f7;
+          max-width: 58%;
           white-space: nowrap;
           overflow: hidden;
           text-overflow: ellipsis;
@@ -1035,66 +1051,69 @@ class EzvizHp7IntercomCard extends HTMLElement {
           align-items: center;
           gap: 6px;
           font-size: 12px;
-          font-weight: 600;
-          padding: 4px 10px;
-          border-radius: 999px;
-          background: rgba(0, 0, 0, 0.58);
-          backdrop-filter: blur(8px);
-          color: #fff;
+          font-weight: 500;
+          padding: 5px 12px;
+          border-radius: var(--md-sys-shape-corner-full, 9999px);
+          background: rgba(18, 19, 24, 0.65);
+          backdrop-filter: blur(10px);
+          color: #f3f2f7;
         }
         .dot {
           width: 8px;
           height: 8px;
           border-radius: 50%;
-          background: #9ca3af;
+          background: var(--md-sys-color-outline, #9ca3af);
         }
-        .pill.live .dot { background: #22c55e; }
-        .pill.connecting .dot { background: #f59e0b; animation: pulse 1.2s infinite; }
-        .pill.error .dot { background: #ef4444; }
-        .pill.talking .dot { background: #ef4444; animation: pulse 0.7s infinite; }
+        .pill.live .dot { background: #4ade80; }
+        .pill.connecting .dot { background: #fbbf24; animation: pulse 1.2s infinite; }
+        .pill.error .dot { background: var(--md-sys-color-error, #ffb4ab); }
+        .pill.talking .dot { background: var(--md-sys-color-error, #ffb4ab); animation: pulse 0.7s infinite; }
         .overlay-bottom {
           position: absolute;
-          bottom: 10px;
-          right: 10px;
+          bottom: 12px;
+          right: 12px;
           display: flex;
-          gap: 6px;
+          gap: 8px;
         }
         .icon-btn {
-          width: 36px;
-          height: 36px;
+          width: 38px;
+          height: 38px;
           border: none;
-          border-radius: 50%;
-          background: rgba(0, 0, 0, 0.58);
-          backdrop-filter: blur(8px);
-          color: #fff;
+          border-radius: var(--md-sys-shape-corner-full, 9999px);
+          background: rgba(18, 19, 24, 0.64);
+          backdrop-filter: blur(10px);
+          color: #f3f2f7;
           display: inline-flex;
           align-items: center;
           justify-content: center;
           cursor: pointer;
           padding: 0;
           -webkit-tap-highlight-color: transparent;
+          transition: transform 0.12s ease, background 0.15s ease;
         }
-        .icon-btn:active { transform: scale(0.94); }
+        .icon-btn:active { transform: scale(0.92); }
         .controls {
-          padding: 12px;
+          padding: 14px;
           display: flex;
           flex-direction: column;
           gap: 10px;
         }
         .talk-row {
           display: flex;
-          gap: 8px;
+          gap: 10px;
           align-items: stretch;
         }
         .ptt-btn {
           flex: 1;
           min-height: 52px;
           border: none;
-          border-radius: 12px;
-          background: var(--primary-color, #03a9f4);
-          color: #fff;
+          border-radius: var(--md-sys-shape-corner-full, 9999px);
+          background: var(--md-sys-color-primary, var(--primary-color, #03a9f4));
+          color: var(--md-sys-color-on-primary, var(--text-primary-color, #fff));
+          font-family: inherit;
           font-size: 15px;
           font-weight: 600;
+          letter-spacing: 0.15px;
           display: inline-flex;
           align-items: center;
           justify-content: center;
@@ -1104,60 +1123,99 @@ class EzvizHp7IntercomCard extends HTMLElement {
           -webkit-user-select: none;
           touch-action: none;
           -webkit-tap-highlight-color: transparent;
-          transition: background 0.15s ease, transform 0.1s ease, box-shadow 0.15s ease;
+          transition: background 0.18s ease, color 0.18s ease, transform 0.1s ease, box-shadow 0.18s ease;
         }
         .ptt-btn.active {
-          background: var(--error-color, #db4437);
-          transform: scale(0.99);
-          box-shadow: 0 0 0 4px rgba(219, 68, 55, 0.28);
+          background: var(--md-sys-color-error, var(--error-color, #db4437));
+          color: var(--md-sys-color-on-error, #fff);
+          transform: scale(0.985);
+          box-shadow: 0 0 0 4px color-mix(in srgb, var(--md-sys-color-error, #db4437) 30%, transparent);
         }
         .hf-btn {
           width: 52px;
           min-height: 52px;
-          border: 1px solid var(--divider-color, rgba(255,255,255,0.14));
-          border-radius: 12px;
-          background: transparent;
-          color: var(--primary-text-color, #fff);
+          border: none;
+          border-radius: var(--md-sys-shape-corner-full, 9999px);
+          background: var(--md-sys-color-secondary-container, rgba(127,127,127,0.18));
+          color: var(--md-sys-color-on-secondary-container, var(--primary-text-color, #fff));
           display: inline-flex;
           align-items: center;
           justify-content: center;
           cursor: pointer;
           -webkit-tap-highlight-color: transparent;
+          transition: background 0.18s ease, color 0.18s ease, transform 0.1s ease;
         }
+        .hf-btn:active { transform: scale(0.94); }
         .hf-btn.active {
-          background: var(--error-color, #db4437);
-          border-color: transparent;
-          color: #fff;
+          background: var(--md-sys-color-error, var(--error-color, #db4437));
+          color: var(--md-sys-color-on-error, #fff);
         }
         .vol-row {
           display: flex;
           align-items: center;
-          gap: 8px;
-          padding: 4px 8px;
-          border-radius: 10px;
-          background: rgba(127, 127, 127, 0.1);
+          gap: 10px;
+          padding: 6px 10px 6px 14px;
+          border-radius: var(--md-sys-shape-corner-large, 16px);
+          background: var(--md-sys-color-surface-container-high, var(--secondary-background-color, rgba(127, 127, 127, 0.12)));
+          color: var(--md-sys-color-on-surface, var(--primary-text-color));
         }
         .vol-row .vol-lbl {
           display: inline-flex;
           align-items: center;
-          gap: 5px;
-          min-width: 72px;
+          gap: 6px;
+          min-width: 74px;
           font-size: 12px;
-          opacity: 0.84;
+          font-weight: 500;
+          color: var(--md-sys-color-on-surface-variant, var(--secondary-text-color));
           white-space: nowrap;
         }
         .vol-row .vol-lbl svg {
-          width: 16px;
-          height: 16px;
+          width: 17px;
+          height: 17px;
         }
         .vol-slider {
+          -webkit-appearance: none;
+          appearance: none;
           flex: 1;
-          accent-color: var(--primary-color, #03a9f4);
+          height: 6px;
+          border-radius: var(--md-sys-shape-corner-full, 9999px);
+          background: linear-gradient(
+            to right,
+            var(--md-sys-color-primary, var(--primary-color, #03a9f4)) 0%,
+            var(--md-sys-color-primary, var(--primary-color, #03a9f4)) var(--vol-pct, 50%),
+            var(--md-sys-color-surface-container-highest, rgba(127, 127, 127, 0.3)) var(--vol-pct, 50%),
+            var(--md-sys-color-surface-container-highest, rgba(127, 127, 127, 0.3)) 100%
+          );
           cursor: pointer;
           margin: 0;
+          outline: none;
+        }
+        .vol-slider::-webkit-slider-thumb {
+          -webkit-appearance: none;
+          appearance: none;
+          width: 18px;
+          height: 18px;
+          border-radius: 50%;
+          background: var(--md-sys-color-primary, var(--primary-color, #03a9f4));
+          border: 2px solid var(--md-sys-color-surface-container-high, var(--card-background-color, #292a2f));
+          box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+          cursor: pointer;
+          transition: transform 0.12s ease;
+        }
+        .vol-slider::-webkit-slider-thumb:active {
+          transform: scale(1.15);
+        }
+        .vol-slider::-moz-range-thumb {
+          width: 18px;
+          height: 18px;
+          border-radius: 50%;
+          background: var(--md-sys-color-primary, var(--primary-color, #03a9f4));
+          border: 2px solid var(--md-sys-color-surface-container-high, var(--card-background-color, #292a2f));
+          box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+          cursor: pointer;
         }
         .vol-slider:disabled {
-          opacity: 0.55;
+          opacity: 0.45;
           cursor: not-allowed;
         }
         .vol-val {
@@ -1166,33 +1224,34 @@ class EzvizHp7IntercomCard extends HTMLElement {
           font-size: 12px;
           font-weight: 600;
           font-variant-numeric: tabular-nums;
-          opacity: 0.9;
+          color: var(--md-sys-color-on-surface, var(--primary-text-color));
         }
         .pin-btn {
-          width: 28px;
-          height: 28px;
+          width: 30px;
+          height: 30px;
           border: none;
-          border-radius: 8px;
+          border-radius: var(--md-sys-shape-corner-full, 9999px);
           background: transparent;
-          color: var(--secondary-text-color, #9ca3af);
+          color: var(--md-sys-color-on-surface-variant, var(--secondary-text-color, #9ca3af));
           display: inline-flex;
           align-items: center;
           justify-content: center;
           cursor: pointer;
           padding: 0;
           -webkit-tap-highlight-color: transparent;
+          transition: background 0.15s ease, color 0.15s ease;
         }
         .pin-btn svg {
           width: 16px;
           height: 16px;
         }
         .pin-btn.pinned {
-          background: var(--primary-color, #03a9f4);
-          color: #fff;
+          background: var(--md-sys-color-primary-container, var(--primary-color, #03a9f4));
+          color: var(--md-sys-color-on-primary-container, #fff);
         }
         .pin-btn:disabled {
           cursor: default;
-          opacity: 0.9;
+          opacity: 0.92;
         }
         .extras {
           display: flex;
@@ -1201,13 +1260,14 @@ class EzvizHp7IntercomCard extends HTMLElement {
         }
         .action-btn {
           flex: 1;
-          min-width: 100px;
-          min-height: 40px;
-          padding: 0 12px;
-          border: 1px solid var(--divider-color, rgba(255,255,255,0.14));
-          border-radius: 10px;
-          background: transparent;
-          color: var(--primary-text-color, #fff);
+          min-width: 96px;
+          min-height: 42px;
+          padding: 0 14px;
+          border: none;
+          border-radius: var(--md-sys-shape-corner-full, 9999px);
+          background: var(--md-sys-color-surface-container-high, var(--secondary-background-color, rgba(127,127,127,0.14)));
+          color: var(--md-sys-color-on-surface, var(--primary-text-color, #fff));
+          font-family: inherit;
           font-size: 13px;
           font-weight: 500;
           display: inline-flex;
@@ -1216,17 +1276,17 @@ class EzvizHp7IntercomCard extends HTMLElement {
           gap: 6px;
           cursor: pointer;
           -webkit-tap-highlight-color: transparent;
+          transition: background 0.16s ease, color 0.16s ease, transform 0.1s ease;
         }
+        .action-btn:active { transform: scale(0.97); }
         .action-btn.confirm {
-          background: var(--warning-color, #f59e0b);
-          border-color: transparent;
-          color: #000;
-          font-weight: 700;
+          background: var(--md-sys-color-tertiary-container, var(--warning-color, #f59e0b));
+          color: var(--md-sys-color-on-tertiary-container, #000);
+          font-weight: 600;
         }
         .action-btn.on {
-          background: var(--primary-color, #03a9f4);
-          border-color: transparent;
-          color: #fff;
+          background: var(--md-sys-color-primary-container, var(--primary-color, #03a9f4));
+          color: var(--md-sys-color-on-primary-container, #fff);
         }
         svg { width: 20px; height: 20px; fill: currentColor; }
         @keyframes pulse {
@@ -1268,13 +1328,13 @@ class EzvizHp7IntercomCard extends HTMLElement {
           </div>
           <div id="speaker-row" class="vol-row">
             <span class="vol-lbl">${this._iconVolumeOn()}Doorbell</span>
-            <input id="speaker-slider" class="vol-slider" type="range" min="0" max="300" step="5" value="${this._speakerVolume}" aria-label="Doorbell volume" />
+            <input id="speaker-slider" class="vol-slider" type="range" min="0" max="${MAX_VOLUME_PCT}" step="5" value="${this._speakerVolume}" aria-label="Doorbell volume" />
             <span id="speaker-val" class="vol-val">${this._speakerVolume}%</span>
             <button id="btn-speaker-pin" class="pin-btn" title="Pin doorbell volume">${this._iconPin()}</button>
           </div>
           <div id="mic-row" class="vol-row">
             <span class="vol-lbl">${this._iconMic()}Mic</span>
-            <input id="mic-slider" class="vol-slider" type="range" min="0" max="300" step="5" value="${this._micVolume}" aria-label="Microphone volume" />
+            <input id="mic-slider" class="vol-slider" type="range" min="0" max="${MAX_VOLUME_PCT}" step="5" value="${this._micVolume}" aria-label="Microphone volume" />
             <span id="mic-val" class="vol-val">${this._micVolume}%</span>
             <button id="btn-mic-pin" class="pin-btn" title="Pin mic volume">${this._iconPin()}</button>
           </div>
@@ -1579,9 +1639,9 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
         </div>
 
         <div class="section">
-          <div class="section-title">Doorbell Volume (Incoming Audio)</div>
+          <div class="section-title">Doorbell Volume (Incoming Audio, 0–200%)</div>
           <div class="slider-row">
-            <input id="ed-spk-vol" type="range" min="0" max="300" step="5" value="${sv}" />
+            <input id="ed-spk-vol" type="range" min="0" max="${MAX_VOLUME_PCT}" step="5" value="${sv}" />
             <span id="ed-spk-vol-lbl" class="slider-val">${sv}%</span>
           </div>
           <label class="chk">
@@ -1595,9 +1655,9 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
         </div>
 
         <div class="section">
-          <div class="section-title">Microphone Volume (Outgoing Voice)</div>
+          <div class="section-title">Microphone Volume (Outgoing Voice, 0–200%)</div>
           <div class="slider-row">
-            <input id="ed-mic-vol" type="range" min="0" max="300" step="5" value="${mv}" />
+            <input id="ed-mic-vol" type="range" min="0" max="${MAX_VOLUME_PCT}" step="5" value="${mv}" />
             <span id="ed-mic-vol-lbl" class="slider-val">${mv}%</span>
           </div>
           <label class="chk">
@@ -1608,7 +1668,7 @@ class EzvizHp7IntercomCardEditor extends HTMLElement {
             <input id="ed-show-mic" type="checkbox" />
             <span>Show mic volume slider on card</span>
           </label>
-          <span class="hint">When unpinned, moving either slider syncs across all devices via Home Assistant's Intercom Volume entities. Checking Pin locks the card's level on every device.</span>
+          <span class="hint">100% is calibrated for the HP7 doorbell speaker. Unpinned sliders sync across all devices via Home Assistant's Intercom Volume entities; checking Pin locks the card's level on every device.</span>
         </div>
 
         <div class="field">
