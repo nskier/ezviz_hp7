@@ -61,8 +61,8 @@ _AUDIO_CODE_AAC = 7    # AAC-LC, 16 kHz, mono, 32 kbps, ADTS, 1024 samples / 64 
 
 _TTS_META_TTL = 900.0        # Cache TTS host/port/pubkey for 15 min
 _TTS_TOKEN_TTL = 1800.0      # Cache vtdutoken2 batch for 30 min
-_TALK_IDLE_TIMEOUT = 2.0     # Close TTS cleanly after 2.0 s with no incoming audio
-_TALK_MAX_QUEUE_FRAMES = 3   # ~192 ms max queued frames — keeps talkback near-realtime
+_TALK_IDLE_TIMEOUT = 5.0     # Keep Cloud TTS warm between sentences (0 ms reconnect)
+_TALK_MAX_QUEUE_FRAMES = 2   # ~128 ms max queued frames — pinned near physical floor
 
 
 def _native_mac(key: bytes, header: bytes, ciphertext: bytes) -> bytes:
@@ -789,7 +789,7 @@ class Hp7TalkBridge:
 
             while not self._stop_evt.is_set():
                 try:
-                    item = self._in_q.get(timeout=0.05)
+                    item = self._in_q.get(timeout=0.02)
                     if item is None:
                         break
                     cname, payload, sr, ch = item

@@ -209,7 +209,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 _CARD_URL = "/ezviz_hp7/ezviz-hp7-intercom-card.js"
-_CARD_VERSION = "0.19.9"
+_CARD_VERSION = "0.20.0"
 
 
 async def _async_register_frontend_card(hass: HomeAssistant) -> None:

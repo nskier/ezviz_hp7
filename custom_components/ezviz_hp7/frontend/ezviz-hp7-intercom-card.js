@@ -21,7 +21,7 @@
  *   night_vision_entity: select.kukhnia_domofon_night_vision_mode # optional
  */
 
-const CARD_VERSION = "0.19.9";
+const CARD_VERSION = "0.20.0";
 // Calibrated gain references:
 // - Mic 100% = 0.25x linear gain (sweet spot for the HP7 doorbell speaker).
 // - Doorbell 100% = 2.0x linear gain (boosts quiet doorbell mic; up to 300% = 6.0x with limiter).
@@ -337,6 +337,13 @@ class EzvizHp7IntercomCard extends HTMLElement {
     }
 
     pc.ontrack = (ev) => {
+      // Minimize browser WebRTC playout / jitter buffer delay (Chrome/WebView)
+      if (ev.receiver) {
+        try {
+          if ("playoutDelayHint" in ev.receiver) ev.receiver.playoutDelayHint = 0;
+          if ("jitterBufferTarget" in ev.receiver) ev.receiver.jitterBufferTarget = 0;
+        } catch (_e) {}
+      }
       if (ev.streams && ev.streams[0]) {
         ev.streams[0].getTracks().forEach((t) => mediaStream.addTrack(t));
       } else if (ev.track) {

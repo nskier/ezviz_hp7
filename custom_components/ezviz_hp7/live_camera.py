@@ -784,6 +784,12 @@ class Hp7StreamRelay:
         self._active_lan: bool = False
         self._idle_handle: Optional[asyncio.TimerHandle] = None
         self._active_clients: int = 0
+        # Direct zero-buffer elementary-stream subscribers (Hp7RtspServer PyAV
+        # pipeline): list of (video_es_q, audio_adts_q) fed straight from
+        # PesParser with zero intermediate FFmpeg/MPEG-TS hop.
+        self._direct_es_qs: list[
+            tuple["queue.Queue[Optional[bytes]]", "queue.Queue[Optional[bytes]]"]
+        ] = []
         # True when Hp7RtspServer owns H.264/Opus transcoding + WebRTC delivery.
         self._rtsp_managed: bool = False
 
@@ -1268,6 +1274,58 @@ class Hp7StreamRelay:
         except Exception as exc:  # noqa: BLE001
             _LOGGER.debug("Hp7StreamRelay: could not raise HEVC repair: %s", exc)
 
+    async def subscribe_direct_es(
+        self,
+    ) -> tuple["queue.Queue[Optional[bytes]]", "queue.Queue[Optional[bytes]]"]:
+        """Subscribe directly to decrypted video ES + ADTS AAC audio queues.
+
+        Bypasses the legacy FFmpeg MPEG-TS relay subprocess completely so
+        Hp7RtspServer can transcode HEVC->H.264 and AAC->Opus in-process with
+        zero intermediate muxer/demuxer buffering.
+        """
+        await self.prewarm()
+        v_q: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=48)
+        a_q: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=48)
+        pair = (v_q, a_q)
+        self._direct_es_qs.append(pair)
+        self._active_clients += 1
+        self._arm_idle_timer()
+        return pair
+
+    def unsubscribe_direct_es(
+        self,
+        pair: tuple["queue.Queue[Optional[bytes]]", "queue.Queue[Optional[bytes]]"],
+    ) -> None:
+        """Detach a direct ES subscriber and arm idle teardown if none remain."""
+        if pair in self._direct_es_qs:
+            self._direct_es_qs.remove(pair)
+            self._active_clients = max(0, self._active_clients - 1)
+            self._arm_idle_timer()
+
+    @staticmethod
+    def _direct_put(q: "queue.Queue[Optional[bytes]]", item: bytes) -> None:
+        try:
+            q.put_nowait(item)
+            return
+        except queue.Full:
+            pass
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            q.put_nowait(item)
+        except queue.Full:
+            pass
+
+    def _fanout_direct_video(self, payload: bytes) -> None:
+        for v_q, _ in list(self._direct_es_qs):
+            self._direct_put(v_q, payload)
+
+    def _fanout_direct_audio(self, payload: bytes) -> None:
+        for _, a_q in list(self._direct_es_qs):
+            self._direct_put(a_q, payload)
+
     async def start(self) -> None:
         if self._server is not None:
             return
@@ -1572,6 +1630,8 @@ class Hp7StreamRelay:
                         if stream_id == AUDIO_STREAM_ID and payload:
                             a_bytes += len(payload)
                             self._fanout(self._sub_a_qs, payload)
+                            if self._direct_es_qs:
+                                self._fanout_direct_audio(payload)
                         elif stream_id == VIDEO_STREAM_ID and payload:
                             self._es_dump(payload)
                             if self._detected_codec is None:
@@ -1588,6 +1648,8 @@ class Hp7StreamRelay:
                                         guess, self._serial,
                                     )
                                     self._warn_if_hevc_on_webrtc(guess)
+                            if self._direct_es_qs:
+                                self._fanout_direct_video(payload)
                     self._check_scrambled(parser)
                     if time.monotonic() >= next_v_log:
                         _LOGGER.info(
@@ -1616,6 +1678,8 @@ class Hp7StreamRelay:
                                 )
                                 self._warn_if_hevc_on_webrtc(guess)
                         self._fanout(self._sub_v_qs, payload, video=True)
+                        if self._direct_es_qs:
+                            self._fanout_direct_video(payload)
                         if time.monotonic() >= next_v_log:
                             _LOGGER.info(
                                 "Hp7StreamRelay: broadcast video progress %d B "
@@ -1628,6 +1692,8 @@ class Hp7StreamRelay:
                     elif stream_id == AUDIO_STREAM_ID:
                         a_bytes += len(payload)
                         self._fanout(self._sub_a_qs, payload)
+                        if self._direct_es_qs:
+                            self._fanout_direct_audio(payload)
                         if time.monotonic() >= next_a_log:
                             _LOGGER.info(
                                 "Hp7StreamRelay: broadcast audio progress %d B "
@@ -1663,6 +1729,9 @@ class Hp7StreamRelay:
                 + list(self._sub_raw_qs)
             ):
                 _put_sentinel(q)
+            for v_q, a_q in list(self._direct_es_qs):
+                _put_sentinel(v_q)
+                _put_sentinel(a_q)
             if not self._shared_stop.is_set() and self._loop is not None:
                 # Exited on its own (network error) rather than via
                 # _shutdown_shared, which would have already cleared
