@@ -310,6 +310,7 @@ class Hp7RtspServer:
             tuple[queue.Queue[bytes | None], queue.Queue[bytes | None]] | None
         ) = None
         self._direct_stop = threading.Event()
+        self._force_idr = threading.Event()
         self._video_thread: threading.Thread | None = None
         self._audio_thread: threading.Thread | None = None
         self._idle_handle: asyncio.TimerHandle | None = None
@@ -320,6 +321,10 @@ class Hp7RtspServer:
         self._ready_evt = asyncio.Event()
 
         self._clients: set[_RtspClient] = set()
+
+    def request_keyframe(self) -> None:
+        """Request an immediate H.264 IDR keyframe on the very next frame."""
+        self._force_idr.set()
 
     @property
     def port(self) -> int:
@@ -397,16 +402,18 @@ class Hp7RtspServer:
 
             self._direct_pair = (v_q, a_q)
             self._direct_stop.clear()
+            self._force_idr.set()
             self._sps = None
             self._pps = None
             self._ready_evt.clear()
 
+            catchup = self._relay.direct_es_gop_snapshot()
             loop = asyncio.get_running_loop()
             t0 = time.monotonic()
 
             self._video_thread = threading.Thread(
                 target=self._video_worker,
-                args=(v_q, self._direct_stop, loop, t0),
+                args=(v_q, self._direct_stop, loop, t0, catchup),
                 name=f"hp7-rtsp-vid-{self._relay._serial}",
                 daemon=True,
             )
@@ -475,6 +482,7 @@ class Hp7RtspServer:
         stop_evt: threading.Event,
         loop: asyncio.AbstractEventLoop,
         t0: float,
+        catchup_payloads: list[bytes] | None = None,
     ) -> None:
         import av
 
@@ -506,12 +514,13 @@ class Hp7RtspServer:
                 with suppress(RuntimeError):
                     loop.call_soon_threadsafe(self._on_rtp_batch, 0, pkts)
 
-        def process_au(au: bytes) -> None:
+        def process_au(au: bytes, *, encode: bool = True) -> None:
             nonlocal dec, enc, got_keyframe, enc_pts
             if not au:
                 return
             if codec == "h264" or not self._transcode_to_h264:
-                emit_h264_au(au)
+                if encode:
+                    emit_h264_au(au)
                 return
 
             # Wait for first keyframe (VPS/SPS/PPS/IDR) before feeding HEVC decoder
@@ -538,6 +547,9 @@ class Hp7RtspServer:
                 _LOGGER.debug("Hp7RtspServer: HEVC decode error: %s", exc)
                 return
 
+            if not encode:
+                return
+
             for frame in frames:
                 if enc is None:
                     enc = av.CodecContext.create("libx264", "w")
@@ -546,7 +558,7 @@ class Hp7RtspServer:
                     enc.pix_fmt = "yuv420p"
                     enc.time_base = Fraction(1, 90000)
                     enc.framerate = 15
-                    enc.gop_size = 15
+                    enc.gop_size = 10
                     enc.max_b_frames = 0
                     enc.thread_count = 4
                     enc.options = {
@@ -558,13 +570,18 @@ class Hp7RtspServer:
                         "maxrate": "4M",
                         "bufsize": "4M",
                         "x264-params": (
+                            "keyint=10:min-keyint=1:scenecut=0:"
                             "sliced-threads=1:rc-lookahead=0:"
                             "sync-lookahead=0:bframes=0:repeat-headers=1"
                         ),
                     }
                     enc.open()
                 frame.pts = enc_pts
-                frame.pict_type = 0
+                if self._force_idr.is_set():
+                    self._force_idr.clear()
+                    frame.pict_type = av.video.frame.PictureType.I
+                else:
+                    frame.pict_type = 0
                 enc_pts += 6000
                 try:
                     out_pkts = enc.encode(frame)
@@ -576,7 +593,53 @@ class Hp7RtspServer:
                     if b:
                         emit_h264_au(b)
 
+        def feed_es_payload(payload: bytes, *, encode: bool) -> None:
+            nonlocal codec, has_vcl
+            if codec is None:
+                codec = self._relay.detected_codec or _sniff_es_codec(payload)
+                if codec is None:
+                    return
+
+            b0 = _first_nal_header_byte(payload)
+            if codec == "hevc":
+                is_non_vcl = b0 is not None and ((b0 >> 1) & 0x3F) in (
+                    32, 33, 34, 35, 39, 40
+                )
+            else:
+                is_non_vcl = b0 is not None and (b0 & 0x1F) in (6, 7, 8, 9)
+
+            if is_non_vcl:
+                if has_vcl and au_buf:
+                    process_au(bytes(au_buf), encode=encode)
+                    au_buf.clear()
+                    has_vcl = False
+                au_buf.extend(payload)
+                return
+
+            au_buf.extend(payload)
+            has_vcl = True
+            if len(payload) < 60000:
+                process_au(bytes(au_buf), encode=encode)
+                au_buf.clear()
+                has_vcl = False
+
         try:
+            # Silent HEVC GOP catch-up: decode cached frames since the camera's
+            # last IDR (without encoding them) so the very first live frame can
+            # emit an instant H.264 IDR instead of waiting up to 4s.
+            if catchup_payloads:
+                t_cu = time.monotonic()
+                for idx, cp in enumerate(catchup_payloads):
+                    if stop_evt.is_set():
+                        return
+                    is_last = idx == len(catchup_payloads) - 1
+                    feed_es_payload(cp, encode=is_last)
+                _LOGGER.debug(
+                    "Hp7RtspServer: silent GOP catch-up (%d chunks) in %.0fms",
+                    len(catchup_payloads),
+                    (time.monotonic() - t_cu) * 1000,
+                )
+
             while not stop_evt.is_set():
                 try:
                     payload = v_q.get(timeout=0.1)
@@ -586,35 +649,7 @@ class Hp7RtspServer:
                     break
                 if not payload:
                     continue
-
-                if codec is None:
-                    codec = self._relay.detected_codec or _sniff_es_codec(payload)
-                    if codec is None:
-                        continue
-
-                b0 = _first_nal_header_byte(payload)
-                if codec == "hevc":
-                    is_non_vcl = b0 is not None and ((b0 >> 1) & 0x3F) in (
-                        32, 33, 34, 35, 39, 40
-                    )
-                else:
-                    is_non_vcl = b0 is not None and (b0 & 0x1F) in (6, 7, 8, 9)
-
-                if is_non_vcl:
-                    if has_vcl and au_buf:
-                        process_au(bytes(au_buf))
-                        au_buf.clear()
-                        has_vcl = False
-                    au_buf.extend(payload)
-                    continue
-
-                # VCL slice (or continuation of a large >60KB IDR PES)
-                au_buf.extend(payload)
-                has_vcl = True
-                if len(payload) < 60000:
-                    process_au(bytes(au_buf))
-                    au_buf.clear()
-                    has_vcl = False
+                feed_es_payload(payload, encode=True)
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("Hp7RtspServer: video worker exited: %s", exc)
         finally:
@@ -1074,6 +1109,7 @@ class Hp7RtspServer:
 
                 elif method == "PLAY":
                     await self._ensure_pipeline()
+                    self.request_keyframe()
                     resp = (
                         "RTSP/1.0 200 OK\r\n"
                         f"CSeq: {cseq}\r\n"

@@ -790,6 +790,12 @@ class Hp7StreamRelay:
         self._direct_es_qs: list[
             tuple["queue.Queue[Optional[bytes]]", "queue.Queue[Optional[bytes]]"]
         ] = []
+        # Raw decrypted video ES payloads since the last camera keyframe
+        # (VPS/SPS/IDR), used by Hp7RtspServer for instant silent HEVC decoder
+        # catch-up so cold viewers don't wait up to 4s for the camera's next IDR.
+        self._direct_es_gop: list[bytes] = []
+        self._direct_es_gop_bytes: int = 0
+        self._direct_es_gop_lock = threading.Lock()
         # True when Hp7RtspServer owns H.264/Opus transcoding + WebRTC delivery.
         self._rtsp_managed: bool = False
 
@@ -1318,7 +1324,27 @@ class Hp7StreamRelay:
         except queue.Full:
             pass
 
+    def direct_es_gop_snapshot(self) -> list[bytes]:
+        """Return raw video ES payloads since the last camera keyframe."""
+        with self._direct_es_gop_lock:
+            return list(self._direct_es_gop)
+
+    def _direct_es_gop_update(self, payload: bytes) -> None:
+        is_start = _has_param_sets(payload)
+        with self._direct_es_gop_lock:
+            if is_start:
+                self._direct_es_gop = [payload]
+                self._direct_es_gop_bytes = len(payload)
+            elif self._direct_es_gop:
+                if self._direct_es_gop_bytes + len(payload) > GOP_CACHE_MAX:
+                    self._direct_es_gop = []
+                    self._direct_es_gop_bytes = 0
+                else:
+                    self._direct_es_gop.append(payload)
+                    self._direct_es_gop_bytes += len(payload)
+
     def _fanout_direct_video(self, payload: bytes) -> None:
+        self._direct_es_gop_update(payload)
         for v_q, _ in list(self._direct_es_qs):
             self._direct_put(v_q, payload)
 
@@ -1573,6 +1599,9 @@ class Hp7StreamRelay:
         with self._gop_lock:
             self._gop_buf = bytearray()
             self._param_sets = b""
+        with self._direct_es_gop_lock:
+            self._direct_es_gop = []
+            self._direct_es_gop_bytes = 0
         self._es_dump_buf = bytearray()
         self._es_dump_done = False
         self._ps_dump_buf = bytearray()
@@ -1648,8 +1677,9 @@ class Hp7StreamRelay:
                                         guess, self._serial,
                                     )
                                     self._warn_if_hevc_on_webrtc(guess)
-                            if self._direct_es_qs:
-                                self._fanout_direct_video(payload)
+                            # Always keep the lightweight direct ES GOP cache warm
+                            # so a cold WebRTC viewer can catch up immediately.
+                            self._fanout_direct_video(payload)
                     self._check_scrambled(parser)
                     if time.monotonic() >= next_v_log:
                         _LOGGER.info(
@@ -1678,8 +1708,7 @@ class Hp7StreamRelay:
                                 )
                                 self._warn_if_hevc_on_webrtc(guess)
                         self._fanout(self._sub_v_qs, payload, video=True)
-                        if self._direct_es_qs:
-                            self._fanout_direct_video(payload)
+                        self._fanout_direct_video(payload)
                         if time.monotonic() >= next_v_log:
                             _LOGGER.info(
                                 "Hp7StreamRelay: broadcast video progress %d B "
@@ -2279,6 +2308,22 @@ class Hp7LiveCamera(Camera):
         if self._relay.port == 0:
             return None
         return self._relay.http_stream_url
+
+    async def async_handle_async_webrtc_offer(
+        self, offer_sdp: str, session_id: str, send_message: Any
+    ) -> None:
+        """Force immediate H.264 IDR keyframes when a new WebRTC viewer joins."""
+        if self._rtsp_server is not None:
+            self._rtsp_server.request_keyframe()
+            loop = asyncio.get_running_loop()
+            # Follow-up IDR pulses right as ICE/DTLS completes (~150-350 ms)
+            # so the browser paints its first frame immediately instead of
+            # waiting for the next scheduled GOP keyframe.
+            loop.call_later(0.15, self._rtsp_server.request_keyframe)
+            loop.call_later(0.35, self._rtsp_server.request_keyframe)
+        await super().async_handle_async_webrtc_offer(
+            offer_sdp, session_id, send_message
+        )
 
     async def handle_async_mjpeg_stream(self, request):
         """Serve a per-viewer MJPEG transcode of the live stream.
