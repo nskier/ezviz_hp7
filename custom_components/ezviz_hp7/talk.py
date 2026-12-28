@@ -531,6 +531,7 @@ class Hp7TalkBridge:
         self._worker: threading.Thread | None = None
         self._stop_evt = threading.Event()
         self._last_rx: float = 0.0
+        self._last_fail: float = 0.0
         self._active = False
 
     @property
@@ -610,9 +611,12 @@ class Hp7TalkBridge:
         """Enqueue one incoming backchannel audio payload (non-blocking)."""
         if not payload:
             return
-        self._last_rx = time.monotonic()
+        now = time.monotonic()
+        self._last_rx = now
         with self._lock:
             if self._worker is None or not self._worker.is_alive():
+                if (now - self._last_fail) < 3.0:
+                    return
                 self._stop_evt.clear()
                 # Clear stale items from any prior burst
                 try:
@@ -751,7 +755,14 @@ class Hp7TalkBridge:
                 except Exception:  # noqa: BLE001
                     break
         except Exception as exc:  # noqa: BLE001
-            _LOGGER.warning("Hp7Talk: talkback session failed: %s", exc)
+            self._last_fail = time.monotonic()
+            # Never log raw URLs/tokens (e.g. ssid/sign query parameters).
+            msg = str(exc).split("?", 1)[0]
+            _LOGGER.warning(
+                "Hp7Talk: talkback session failed (%s): %s",
+                type(exc).__name__,
+                msg[:200],
+            )
         finally:
             self._active = False
             if sess is not None:

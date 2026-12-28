@@ -669,10 +669,16 @@ def _derive_auth_addr(token: Any) -> str:
         region = host[len(prefix) : -len(suffix)]
         if region:
             return f"https://{region}auth.ezvizlife.com"
-    # Russian regional API (apirus.ezvizru.com -> rusauth.ezvizru.com)
+    # Russian regional API (apiirus.ezvizru.com / apirus.ezvizru.com -> rusauth.ezvizru.com)
     ru_suffix = ".ezvizru.com"
-    if host.startswith("api") and host.endswith(ru_suffix):
-        region = host[3 : -len(ru_suffix)]
+    if host.endswith(ru_suffix):
+        sub = host[: -len(ru_suffix)]
+        if sub.startswith("apii"):
+            region = sub[4:]
+        elif sub.startswith("api"):
+            region = sub[3:]
+        else:
+            region = ""
         if region:
             return f"https://{region}auth.ezvizru.com"
         return "https://auth.ezvizru.com"

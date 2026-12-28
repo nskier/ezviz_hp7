@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -198,12 +199,39 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     }
 
     _async_register_services(hass)
+    await _async_register_frontend_card(hass)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
     
     return True
+
+
+_CARD_URL = "/ezviz_hp7/ezviz-hp7-intercom-card.js"
+_CARD_VERSION = "0.19.1"
+
+
+async def _async_register_frontend_card(hass: HomeAssistant) -> None:
+    """Serve and auto-load the bundled Push-to-Talk Lovelace card (idempotent)."""
+    key = f"{DOMAIN}_frontend_registered"
+    if hass.data.get(key):
+        return
+    card_path = Path(__file__).parent / "frontend" / "ezviz-hp7-intercom-card.js"
+    if not card_path.is_file():
+        return
+    try:
+        from homeassistant.components.frontend import add_extra_js_url
+        from homeassistant.components.http import StaticPathConfig
+
+        await hass.http.async_register_static_paths(
+            [StaticPathConfig(_CARD_URL, str(card_path), cache_headers=False)]
+        )
+        add_extra_js_url(hass, f"{_CARD_URL}?v={_CARD_VERSION}")
+        hass.data[key] = True
+        _LOGGER.debug("EZVIZ HP7: registered Lovelace card at %s", _CARD_URL)
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.debug("EZVIZ HP7: frontend card registration skipped: %s", exc)
 
 
 def _async_register_services(hass: HomeAssistant) -> None:
