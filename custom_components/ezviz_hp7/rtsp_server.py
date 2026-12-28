@@ -276,8 +276,11 @@ class Hp7RtspServer:
                 _LOGGER.warning("Hp7RtspServer: relay port is 0, cannot start")
                 return False
 
-            # Prewarm the underlying LAN/VTM source before spawning FFmpeg
+            # Prewarm the underlying LAN/VTM source and Cloud TTS metadata
+            # so pressing Talk pays zero cloud HTTP latency.
             await self._relay.prewarm()
+            if self._talk_bridge is not None:
+                self._talk_bridge.prewarm_metadata_async()
 
             loop = asyncio.get_running_loop()
             v_port = _free_udp_port()

@@ -61,8 +61,8 @@ _AUDIO_CODE_AAC = 7    # AAC-LC, 16 kHz, mono, 32 kbps, ADTS, 1024 samples / 64 
 
 _TTS_META_TTL = 900.0        # Cache TTS host/port/pubkey for 15 min
 _TTS_TOKEN_TTL = 1800.0      # Cache vtdutoken2 batch for 30 min
-_TALK_IDLE_TIMEOUT = 2.5     # Close TTS cleanly after 2.5 s with no incoming audio
-_TALK_MAX_QUEUE_FRAMES = 25  # ~1.6 s max buffered audio before dropping oldest
+_TALK_IDLE_TIMEOUT = 2.0     # Close TTS cleanly after 2.0 s with no incoming audio
+_TALK_MAX_QUEUE_FRAMES = 3   # ~192 ms max queued frames — keeps talkback near-realtime
 
 
 def _native_mac(key: bytes, header: bytes, ciphertext: bytes) -> bytes:
@@ -156,9 +156,12 @@ def _adts_wrap_aac_16k_mono(raw_aac: bytes) -> bytes:
 class TalkAudioTranscoder:
     """In-process PyAV transcoder from backchannel RTP payloads to TTS units.
 
-    Supports incoming ``opus`` (48 kHz), ``pcmu`` (8 kHz), ``pcma`` (8 kHz),
-    and raw ``pcm16`` (16 kHz mono) and outputs complete frames matching the
-    doorbell's negotiated TTS codec (AAC-LC 16 kHz mono ADTS or G.711).
+    Uses a single persistent ``av.AudioResampler`` + ``av.AudioFifo`` so there
+    are zero SIMD line-size padding artifacts and zero filter-reset clicks
+    between frames. Supports incoming ``opus`` (48 kHz), ``pcmu`` (8 kHz),
+    ``pcma`` (8 kHz), and raw ``pcm16`` (16 kHz mono) and outputs complete
+    frames matching the doorbell's negotiated TTS codec (AAC-LC 16 kHz mono
+    ADTS or G.711).
     """
 
     def __init__(self, target_audio_code: int = _AUDIO_CODE_AAC) -> None:
@@ -167,7 +170,7 @@ class TalkAudioTranscoder:
         self._dec: Any = None
         self._enc: Any = None
         self._resampler: Any = None
-        self._pcm_buf = bytearray()
+        self._fifo: Any = None
         self._pts = 0
         self._init_encoder()
 
@@ -197,6 +200,8 @@ class TalkAudioTranscoder:
         else:
             raise RuntimeError(f"Unsupported TTS target audio_code={self._target_code}")
 
+        self._fifo = av.AudioFifo()
+
     def _ensure_decoder(self, codec_name: str, sample_rate: int, channels: int) -> None:
         key = f"{codec_name}:{sample_rate}:{channels}"
         if self._in_codec == key:
@@ -205,7 +210,7 @@ class TalkAudioTranscoder:
 
         self._in_codec = key
         self._dec = None
-        self._pcm_buf.clear()
+        self._fifo = av.AudioFifo()
 
         cname = codec_name.lower()
         if cname in ("pcmu", "mulaw", "pcm_mulaw"):
@@ -226,8 +231,9 @@ class TalkAudioTranscoder:
             dec.open()
             self._dec = dec
 
+        # Single persistent resampler directly to encoder's exact format/rate/layout.
         self._resampler = av.AudioResampler(
-            format="s16",
+            format=self._target_fmt,
             layout="mono",
             rate=self._target_rate,
         )
@@ -249,13 +255,14 @@ class TalkAudioTranscoder:
 
         if self._dec is None:
             # Raw signed 16-bit LE mono PCM
+            n_samples = len(payload) // 2
             frame = av.AudioFrame(
                 format="s16",
                 layout="mono",
-                samples=len(payload) // 2,
+                samples=n_samples,
             )
             frame.sample_rate = sample_rate
-            frame.planes[0].update(payload[: (len(payload) // 2) * 2])
+            frame.planes[0].update(payload[: n_samples * 2])
             decoded_frames = [frame]
         else:
             pkt = av.Packet(payload)
@@ -267,49 +274,27 @@ class TalkAudioTranscoder:
 
         for df in decoded_frames:
             for rf in self._resampler.resample(df):
-                self._pcm_buf.extend(bytes(rf.planes[0]))
+                if rf.samples > 0:
+                    self._fifo.write(rf)
 
         return self._drain_encoded()
 
     def _drain_encoded(self) -> list[bytes]:
-        import av
-
         out: list[bytes] = []
-        bytes_per_frame = self._frame_samples * 2  # mono s16le
-        while len(self._pcm_buf) >= bytes_per_frame:
-            raw_pcm = bytes(self._pcm_buf[:bytes_per_frame])
-            del self._pcm_buf[:bytes_per_frame]
-
-            frame = av.AudioFrame(
-                format="s16",
-                layout="mono",
-                samples=self._frame_samples,
-            )
-            frame.sample_rate = self._target_rate
-            frame.planes[0].update(raw_pcm)
-
-            if self._target_fmt != "s16":
-                # Convert s16 -> fltp for AAC encoder
-                resamp = av.AudioResampler(
-                    format=self._target_fmt,
-                    layout="mono",
-                    rate=self._target_rate,
-                )
-                frames = resamp.resample(frame)
-            else:
-                frames = [frame]
-
-            for ef in frames:
-                ef.pts = self._pts
-                self._pts += ef.samples
-                for pkt in self._enc.encode(ef):
-                    data = bytes(pkt)
-                    if not data:
-                        continue
-                    if self._target_code == _AUDIO_CODE_AAC:
-                        out.append(_adts_wrap_aac_16k_mono(data))
-                    else:
-                        out.append(data)
+        while self._fifo.samples >= self._frame_samples:
+            ef = self._fifo.read(self._frame_samples)
+            if ef is None:
+                break
+            ef.pts = self._pts
+            self._pts += ef.samples
+            for pkt in self._enc.encode(ef):
+                data = bytes(pkt)
+                if not data:
+                    continue
+                if self._target_code == _AUDIO_CODE_AAC:
+                    out.append(_adts_wrap_aac_16k_mono(data))
+                else:
+                    out.append(data)
         return out
 
     def flush(self) -> list[bytes]:
@@ -318,6 +303,11 @@ class TalkAudioTranscoder:
         if self._enc is None:
             return out
         try:
+            if self._resampler is not None:
+                for rf in self._resampler.resample(None):
+                    if rf.samples > 0:
+                        self._fifo.write(rf)
+            out.extend(self._drain_encoded())
             for pkt in self._enc.encode(None):
                 data = bytes(pkt)
                 if not data:
@@ -680,6 +670,43 @@ class Hp7TalkBridge:
         assert last_exc is not None
         raise last_exc
 
+    def prewarm_metadata_async(self) -> None:
+        """Warm TTS relay metadata and VTDU tokens in the background.
+
+        Called when live video opens so pressing Talk only pays one TCP+ECDH
+        round-trip (~150 ms) instead of two sequential cloud HTTP fetches.
+        """
+        now = time.monotonic()
+        have_meta = (
+            self._meta_cache is not None
+            and (now - self._meta_cache[4]) < _TTS_META_TTL
+        )
+        have_toks = bool(self._tokens) and (now - self._tokens_ts) < _TTS_TOKEN_TTL
+        if have_meta and have_toks:
+            return
+
+        def _warm() -> None:
+            try:
+                self._get_tts_meta(force=False)
+                if not self._tokens or (time.monotonic() - self._tokens_ts) >= _TTS_TOKEN_TTL:
+                    # Populate token batch without consuming one
+                    self._api.ensure_client()
+                    client = self._api._client
+                    if client is not None:
+                        resp = get_vtdu_token_v2(client)
+                        toks = [t for t in (resp.get("tokens") or []) if isinstance(t, str) and t]
+                        if toks:
+                            self._tokens = deque(toks)
+                            self._tokens_ts = time.monotonic()
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("Hp7Talk: prewarm metadata skipped: %s", type(exc).__name__)
+
+        threading.Thread(
+            target=_warm,
+            name=f"hp7-talk-warm-{self._serial}",
+            daemon=True,
+        ).start()
+
     def _run_session(self) -> None:
         sess: Hp7TalkSession | None = None
         sent_frames = 0
@@ -687,15 +714,30 @@ class Hp7TalkBridge:
             sess = self._open_session()
             self._active = True
             transcoder = TalkAudioTranscoder(target_audio_code=sess.audio_code)
-            unit_dur = sess.frame_duration
             pending_units: deque[bytes] = deque()
-            next_send = time.monotonic()
+
+            # Discard stale RTP packets accumulated during the TCP+START
+            # handshake, keeping only the latest ~4 packets (~80 ms) so
+            # talkback starts right at the live edge with zero backlog.
+            recent: deque[tuple[str, bytes, int, int]] = deque(maxlen=4)
+            try:
+                while True:
+                    it = self._in_q.get_nowait()
+                    if it is None:
+                        self._stop_evt.set()
+                        break
+                    recent.append(it)
+            except queue.Empty:
+                pass
+            for cname, payload, sr, ch in recent:
+                for unit in transcoder.transcode(
+                    cname, payload, sample_rate=sr, channels=ch
+                ):
+                    pending_units.append(unit)
 
             while not self._stop_evt.is_set():
-                # Pull all available incoming RTP packets and transcode
-                timeout = 0.02 if pending_units else 0.1
                 try:
-                    item = self._in_q.get(timeout=timeout)
+                    item = self._in_q.get(timeout=0.05)
                     if item is None:
                         break
                     cname, payload, sr, ch = item
@@ -703,7 +745,7 @@ class Hp7TalkBridge:
                         cname, payload, sample_rate=sr, channels=ch
                     ):
                         pending_units.append(unit)
-                    # Drain any additional queued packets without blocking
+                    # Drain any additional queued packets immediately
                     while not self._in_q.empty():
                         item2 = self._in_q.get_nowait()
                         if item2 is None:
@@ -717,20 +759,18 @@ class Hp7TalkBridge:
                 except queue.Empty:
                     pass
 
-                # Bound latency if producer bursts ahead
+                # Strictly cap backlog to <= 3 frames (~192 ms) so latency can
+                # never drift behind realtime.
                 while len(pending_units) > _TALK_MAX_QUEUE_FRAMES:
                     pending_units.popleft()
 
-                # Send paced frames
-                now = time.monotonic()
-                while pending_units and now >= next_send:
+                # Incoming RTP from the browser microphone is already paced at
+                # 1.0x realtime, so send every completed frame immediately with
+                # zero artificial pacing delay.
+                while pending_units:
                     unit = pending_units.popleft()
                     sess.send_audio_frame(unit)
                     sent_frames += 1
-                    # Allow gentle catch-up if 3+ frames queued so latency stays tight
-                    pace = unit_dur * (0.85 if len(pending_units) >= 3 else 1.0)
-                    next_send = max(now, next_send) + pace
-                    now = time.monotonic()
 
                 sess.drain_incoming()
 
